@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.ai.rag.embeddings import EmbeddingService
 from app.domain.models.document_chunk import DocumentChunk
 from app.domain.models.source_image import SourceImage, SourceImageChunk
+from app.domain.services.citation_formatter import humanize_filename
 from app.domain.services.platform_settings_service import SettingsCache
 
 logger = structlog.get_logger()
@@ -42,6 +43,10 @@ class SearchResult:
 
     chunk: DocumentChunk
     similarity_score: float
+    # Readable name of the chunk's document (from course_resources), when the
+    # chunk is tied to one. Used in prompts and citations instead of
+    # ``chunk.source``, which is a collection UUID for AI-created courses (#2782).
+    source_label: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary for API responses."""
@@ -160,6 +165,11 @@ class SemanticRetriever:
             SELECT
                 id, content, source, chapter, page, level, language,
                 token_count, chunk_index, created_at,
+                (
+                    SELECT coalesce(cr.parent_filename, cr.filename)
+                    FROM course_resources cr
+                    WHERE cr.id = document_chunks.course_resource_id
+                ) AS document_name,
                 1 - ({vec_expr}) as similarity
             FROM document_chunks
             WHERE {where_sql}
@@ -199,7 +209,13 @@ class SemanticRetriever:
                 embedding=None,  # Don't load embeddings for results
             )
 
-            search_results.append(SearchResult(chunk=chunk, similarity_score=float(row.similarity)))
+            search_results.append(
+                SearchResult(
+                    chunk=chunk,
+                    similarity_score=float(row.similarity),
+                    source_label=humanize_filename(row.document_name) or None,
+                )
+            )
 
         logger.info(
             "Semantic search completed",

@@ -279,7 +279,10 @@ class RAGTask(Task):
     base=RAGTask,
     autoretry_for=(Exception,),
     retry_kwargs={"max_retries": 2, "countdown": 60},
-    rate_limit="6/h",
+    # No rate_limit: Celery enforces it per worker with a one-token bucket, so
+    # "6/h" held any second indexation (another course, a retry) for up to 10
+    # minutes. A course can't run twice anyway — indexation_task_id guards it
+    # (#2781).
     time_limit=3600,
     soft_time_limit=3300,
     # ignore_result must stay False (the global default). With ignore_result=True

@@ -23,6 +23,7 @@ from app.ai.prompts.lesson import (
     format_rag_context_for_lesson,
     get_lesson_system_prompt,
 )
+from app.ai.rag.citations import chunk_source_ref
 from app.ai.rag.retriever import SearchResult, SemanticRetriever
 from app.api.v1.schemas.content import (
     CaseStudyContent,
@@ -980,20 +981,8 @@ class LessonGenerationService:
         # Extract source citations from RAG chunks
         sources_cited = []
         for chunk in rag_chunks:
-            if hasattr(chunk, "chunk"):
-                source = chunk.chunk.source
-                chapter = getattr(chunk.chunk, "chapter", None)
-                page = getattr(chunk.chunk, "page", None)
-            else:
-                source = chunk.source
-                chapter = getattr(chunk, "chapter", None)
-                page = getattr(chunk, "page", None)
-
-            source_citation = source.title()
-            if chapter:
-                source_citation += f" Ch.{chapter}"
-            if page:
-                source_citation += f", p.{page}"
+            # Document name, not the collection UUID (#2782).
+            source_citation = chunk_source_ref(chunk)
 
             if source_citation not in sources_cited:
                 sources_cited.append(source_citation)
@@ -1916,20 +1905,8 @@ class CaseStudyGenerationService:
         # Extract source citations from RAG chunks (fallback when JSON sources_cited is empty)
         rag_sources: list[str] = []
         for chunk in rag_chunks:
-            if hasattr(chunk, "chunk"):
-                source = chunk.chunk.source
-                chapter = getattr(chunk.chunk, "chapter", None)
-                page = getattr(chunk.chunk, "page", None)
-            else:
-                source = chunk.source
-                chapter = getattr(chunk, "chapter", None)
-                page = getattr(chunk, "page", None)
-
-            source_citation = source.title()
-            if chapter:
-                source_citation += f" Ch.{chapter}"
-            if page:
-                source_citation += f", p.{page}"
+            # Document name, not the collection UUID (#2782).
+            source_citation = chunk_source_ref(chunk)
 
             if source_citation not in rag_sources:
                 rag_sources.append(source_citation)

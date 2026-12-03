@@ -296,6 +296,36 @@ async def _require_indexed_sources(course: Course, db) -> None:
         )
 
 
+_PART_SUFFIX_RE = re.compile(r"_part(\d+)$")
+
+
+async def _donor_parts(db, donor: CourseResource) -> list[CourseResource]:
+    """Every extracted part of the donor's document, in part order.
+
+    ``extract_course_resource`` splits a PDF over ``upload-max-pdf-chars`` into
+    ``<stem>_part1..N`` rows sharing ``parent_filename``. A donor without a
+    parent is a single row.
+    """
+    if not donor.parent_filename:
+        return [donor]
+    result = await db.execute(
+        select(CourseResource).where(
+            CourseResource.course_id == donor.course_id,
+            CourseResource.parent_filename == donor.parent_filename,
+            CourseResource.extraction_status == EXTRACTION_STATUS_DONE,
+        )
+    )
+    parts = list(result.scalars().all())
+    if not parts:
+        return [donor]
+
+    def _part_number(res: CourseResource) -> int:
+        match = _PART_SUFFIX_RE.search(res.filename or "")
+        return int(match.group(1)) if match else 0
+
+    return sorted(parts, key=_part_number)
+
+
 async def _require_extracted_sources(course: Course, db) -> None:
     """Refuse AI generation when no extracted source text exists for the course.
 
@@ -2184,21 +2214,40 @@ async def upload_course_resource(
         course_dir.mkdir(parents=True, exist_ok=True)
         (course_dir / safe_name).write_bytes(data)
 
-        resource = CourseResource(
-            course_id=course_id,
-            filename=Path(safe_name).stem,
-            parent_filename=donor.parent_filename,
-            raw_text=donor.raw_text,
-            toc_json=donor.toc_json,
-            char_count=donor.char_count,
-            content_hash=donor.content_hash,
-            file_hash=file_hash,
-            summary_text=donor.summary_text,
-            summary_model=donor.summary_model,
-            summary_status=donor.summary_status,
-            extraction_status=EXTRACTION_STATUS_DONE,
-        )
-        db.add(resource)
+        new_stem = Path(safe_name).stem
+        donor_parts = await _donor_parts(db, donor)
+        if len(donor_parts) > 1:
+            # A large PDF is stored as one row per part, and only part 1 carries
+            # file_hash. Copy every part, renamed after this upload the way
+            # extract_course_resource names them, or the course only gets part
+            # 1's text (#2780).
+            copies = [
+                (f"{new_stem}_part{n}", new_stem, part)
+                for n, part in enumerate(donor_parts, start=1)
+            ]
+        else:
+            copies = [(new_stem, donor.parent_filename, donor)]
+
+        created: list[CourseResource] = []
+        for idx, (filename, parent_filename, source) in enumerate(copies):
+            created.append(
+                CourseResource(
+                    course_id=course_id,
+                    filename=filename,
+                    parent_filename=parent_filename,
+                    raw_text=source.raw_text,
+                    toc_json=source.toc_json,
+                    char_count=source.char_count,
+                    content_hash=source.content_hash,
+                    file_hash=file_hash if idx == 0 else None,
+                    summary_text=source.summary_text,
+                    summary_model=source.summary_model,
+                    summary_status=source.summary_status,
+                    extraction_status=EXTRACTION_STATUS_DONE,
+                )
+            )
+        db.add_all(created)
+        resource = created[0]
         if course.creation_step == "upload":
             course.creation_step = "info"
         await db.commit()

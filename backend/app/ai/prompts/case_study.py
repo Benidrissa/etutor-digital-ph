@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Literal
 import structlog
 
 from app.ai.prompts.lesson import _apply_settings_template
+from app.ai.rag.citations import chunk_source_ref
 
 if TYPE_CHECKING:
     from app.domain.models.course import Course
@@ -122,22 +123,9 @@ REFERENCE DOCUMENTS:
     sources = set()
 
     for i, chunk in enumerate(chunks, 1):
-        if hasattr(chunk, "chunk"):
-            content = chunk.chunk.content
-            source = chunk.chunk.source
-            chapter = getattr(chunk.chunk, "chapter", None)
-            page = getattr(chunk.chunk, "page", None)
-        else:
-            content = chunk.content
-            source = chunk.source
-            chapter = getattr(chunk, "chapter", None)
-            page = getattr(chunk, "page", None)
-
-        source_ref = source.title()
-        if chapter:
-            source_ref += f" Ch.{chapter}"
-        if page:
-            source_ref += f", p.{page}"
+        content = chunk.chunk.content if hasattr(chunk, "chunk") else chunk.content
+        # Document name, not the collection UUID (#2782).
+        source_ref = chunk_source_ref(chunk)
 
         formatted_chunks.append(f"[Extrait {i} - {source_ref}]\n{content}\n")
         sources.add(source_ref)

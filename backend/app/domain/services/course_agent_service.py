@@ -154,6 +154,29 @@ _PLACEHOLDER_MODULES = [
 ]
 
 
+# Separator the syllabus task puts between sources in resource_text.
+_SOURCE_SEPARATOR = "\n\n---\n\n"
+
+
+def _shrink_sections(text: str, excess_chars: int, sep: str = _SOURCE_SEPARATOR) -> str:
+    """Remove ``excess_chars`` from ``text`` by shortening every section by the same ratio.
+
+    Cutting the tail of the concatenated sources dropped the last source(s)
+    entirely; shortening each one keeps every source's heading and opening in
+    the prompt (#2780). Sections are split on the separator the syllabus task
+    joins sources with.
+    """
+    if excess_chars <= 0:
+        return text
+    sections = text.split(sep)
+    content_chars = sum(len(s) for s in sections)
+    keep = max(0, content_chars - excess_chars)
+    if content_chars == 0 or keep == 0:
+        return ""
+    ratio = keep / content_chars
+    return sep.join(s[: int(len(s) * ratio)] for s in sections)
+
+
 def _try_parse_modules(raw: str) -> list[dict] | None:
     """Attempt to parse a JSON array of modules, with partial recovery on truncation."""
     import json
@@ -505,9 +528,9 @@ class CourseAgentService:
             available = caps["context_window_tokens"] - caps["max_output_tokens"] - 5_000
             if prompt_tokens_est > available and resource_text:
                 excess_chars = int((prompt_tokens_est - available) * caps["chars_per_token"])
-                resource_text = resource_text[:-excess_chars]
+                resource_text = _shrink_sections(resource_text, excess_chars)
                 logger.warning(
-                    "Truncated resource_text to fit context window",
+                    "Shortened every source proportionally to fit the context window",
                     excess_chars=excess_chars,
                 )
                 resource_block = _make_resource_block(resource_text)
@@ -522,6 +545,7 @@ class CourseAgentService:
                     description_fr=course_description_fr,
                     description_en=course_description_en,
                     audience_type=audience_type,
+                    objectives_json=objectives_json,
                 )
 
             # Force structured output via the save_syllabus tool, through the
