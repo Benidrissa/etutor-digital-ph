@@ -1,5 +1,7 @@
 """RAG pipeline for processing documents into searchable chunks with embeddings."""
 
+import asyncio
+import hashlib
 import uuid
 from collections.abc import Callable
 from pathlib import Path
@@ -7,7 +9,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import structlog
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.rag.chunker import (
@@ -35,6 +37,47 @@ from app.infrastructure.persistence.database import async_session_factory
 from app.infrastructure.storage.s3 import S3StorageService
 
 logger = structlog.get_logger()
+
+# Images of one PDF processed at the same time when no setting overrides it
+# (#2781). Bounded because every image makes several provider calls and some
+# tiers rate-limit hard (staging logged 429s on Moonshot).
+_DEFAULT_IMAGE_CONCURRENCY = 4
+
+
+def _image_concurrency() -> int:
+    """The ``rag-image-concurrency`` platform setting, at least 1."""
+    from app.domain.services.platform_settings_service import SettingsCache
+
+    try:
+        value = int(
+            SettingsCache.instance().get("rag-image-concurrency", _DEFAULT_IMAGE_CONCURRENCY)
+            or _DEFAULT_IMAGE_CONCURRENCY
+        )
+    except (TypeError, ValueError):
+        value = _DEFAULT_IMAGE_CONCURRENCY
+    return max(1, value)
+
+
+async def _run_all_or_raise(coros: list) -> None:
+    """Run ``coros`` as tasks; on the first failure cancel the rest and re-raise it.
+
+    Unlike ``asyncio.gather``, no task keeps running (and using the shared
+    session) after one fails, and unlike ``TaskGroup`` the original exception
+    is raised as is — callers match ``SoftTimeLimitExceeded`` by type.
+    """
+    tasks = [asyncio.ensure_future(c) for c in coros]
+    if not tasks:
+        return
+    try:
+        await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+    for result in results:
+        if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError):
+            raise result
 
 
 class RAGPipeline:
@@ -176,23 +219,32 @@ class RAGPipeline:
 
         stored_count = 0
 
-        for chunk_data, embedding in zip(chunks, embeddings, strict=False):
-            # Check if this chunk already exists (idempotent)
-            existing = await session.execute(
-                select(DocumentChunk).where(
-                    DocumentChunk.source == chunk_data.source,
-                    DocumentChunk.chunk_index == chunk_data.chunk_index,
-                    DocumentChunk.content == chunk_data.content,
+        # Skip a chunk whose (source, chunk_index, content) is already stored or
+        # already queued in this batch — the same rule as before, but with one
+        # lookup per source instead of one SELECT per chunk (#2781).
+        seen: set[tuple[str, int, str]] = set()
+        for src in {c.source for c in chunks}:
+            rows = await session.execute(
+                select(DocumentChunk.chunk_index, func.md5(DocumentChunk.content)).where(
+                    DocumentChunk.source == src
                 )
             )
+            seen.update((src, chunk_index, digest) for chunk_index, digest in rows.all())
 
-            if existing.scalar_one_or_none():
+        for chunk_data, embedding in zip(chunks, embeddings, strict=False):
+            key = (
+                chunk_data.source,
+                chunk_data.chunk_index,
+                hashlib.md5(chunk_data.content.encode("utf-8")).hexdigest(),
+            )
+            if key in seen:
                 logger.debug(
                     "Chunk already exists, skipping",
                     source=chunk_data.source,
                     chunk_index=chunk_data.chunk_index,
                 )
                 continue
+            seen.add(key)
 
             # Create database model
             db_chunk = DocumentChunk(
@@ -423,6 +475,7 @@ class RAGPipeline:
         file_hash: str | None,
         content_hash: str | None,
         session: AsyncSession,
+        clear_existing: bool = False,
     ) -> int | None:
         """Clone source images from a donor course sharing this PDF's identity,
         skipping PDF extraction entirely (#2580).
@@ -431,6 +484,10 @@ class RAGPipeline:
         caller should then run the full extraction pipeline. The image linker is
         idempotent (it dedupes against existing pairs, #2106) so it is safe to call
         this once per resource even when several share the same source.
+
+        ``clear_existing``: delete this resource's own rows just before cloning, so
+        the clone replaces them. Only when a live donor is found — otherwise the
+        rows stay for the extraction path to resume from (#2781).
         """
         donor_images = await self._find_donor_images(
             file_hash, content_hash, new_resource_id, session
@@ -454,6 +511,8 @@ class RAGPipeline:
             )
             return None
 
+        if clear_existing:
+            await self.clear_resource_images(new_source, new_resource_id, session)
         cloned = await self._clone_source_images(
             donor_images, new_source, new_rag_collection_id, new_resource_id, session
         )
@@ -604,17 +663,18 @@ class RAGPipeline:
         content_hash: str | None = None,
         should_stop: "Callable[[], bool] | None" = None,
     ) -> int:
-        """Internal: extract, upload, store, and link images."""
-        # Idempotent re-index (#2580): drop this resource's existing images first so a
-        # re-run replaces rather than appends (neither the clone nor the extract path
-        # below dedupes). DB rows only — cloned rows point at the donor's MinIO object,
-        # which must survive. Scoped by course_resource_id so siblings are untouched.
-        if course_resource_id is not None:
-            await self.clear_resource_images(source, course_resource_id, session)
+        """Internal: extract, upload, store, and link images.
 
+        Images are processed ``rag-image-concurrency`` at a time (#2781): their AI
+        calls run in parallel while every database operation goes through one
+        lock, since an ``AsyncSession`` can't be used concurrently. A re-run
+        resumes: rows this resource already holds for an image (same hash and
+        page) are kept, only the missing images are processed, and rows whose
+        image is no longer in the PDF are removed.
+        """
         # Pre-extraction cache (#2580): if another course already indexed this same
-        # PDF (by file_hash, else content_hash), clone its images and skip PyMuPDF
-        # extraction + WebP re-encode entirely — mirroring the text donor-clone.
+        # PDF (by file_hash, else content_hash), replace this resource's rows with a
+        # clone of its images and skip PyMuPDF extraction + WebP re-encode entirely.
         if course_resource_id is not None and (file_hash or content_hash):
             cached = await self.clone_images_from_donor(
                 new_source=source,
@@ -623,6 +683,7 @@ class RAGPipeline:
                 file_hash=file_hash,
                 content_hash=content_hash,
                 session=session,
+                clear_existing=True,
             )
             if cached is not None:
                 if progress_callback is not None:
@@ -635,27 +696,85 @@ class RAGPipeline:
         extractor = PDFImageExtractor(pdf_path.parent)
         images = extractor.extract_images_from_pdf(pdf_path, source)
 
+        # Resume (#2781): keep what an earlier run of this resource already stored.
+        # Clearing everything first meant a run that ran out of time redid every
+        # image on retry and timed out again at the same point.
+        to_process: list[tuple[int, Any]] = list(enumerate(images))
+        resumed = 0
+        if course_resource_id is not None:
+            existing = (
+                (
+                    await session.execute(
+                        select(SourceImage).where(
+                            SourceImage.source == source,
+                            SourceImage.course_resource_id == course_resource_id,
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            kept: dict[tuple[str | None, int | None], list[SourceImage]] = {}
+            for row in existing:
+                kept.setdefault((row.image_hash, row.page_number), []).append(row)
+            to_process = []
+            for idx, img in enumerate(images):
+                rows = kept.get((img.image_hash, img.page_number)) if img.image_hash else None
+                if rows:
+                    rows.pop()
+                    resumed += 1
+                else:
+                    to_process.append((idx, img))
+            stale = [row.id for rows in kept.values() for row in rows]
+            if stale:
+                await session.execute(delete(SourceImage).where(SourceImage.id.in_(stale)))
+                await session.commit()
+                logger.info(
+                    "Removed image rows no longer in the PDF",
+                    source=source,
+                    course_resource_id=str(course_resource_id),
+                    count=len(stale),
+                )
+            if resumed:
+                logger.info(
+                    "Resuming image indexation — keeping images already stored",
+                    source=source,
+                    course_resource_id=str(course_resource_id),
+                    kept=resumed,
+                    remaining=len(to_process),
+                )
+
         if not images:
             logger.info("No images extracted from PDF", pdf_path=str(pdf_path), source=source)
             return 0
 
         storage = S3StorageService()
         linker = ImageLinker()
-        stored_count = 0
+        stored_count = resumed
+        db_lock = asyncio.Lock()
 
-        for idx, img in enumerate(images):
-            # Out of time budget: stop between images (never mid-image) and fall
-            # through to the linker so what was stored is still usable (#2659).
-            if should_stop is not None and should_stop():
-                logger.warning(
-                    "Stopping image processing early — time budget exhausted",
-                    source=source,
-                    pdf_path=str(pdf_path),
-                    stored=stored_count,
-                    remaining=len(images) - idx,
-                )
-                break
+        def _report(figure_label: str | None) -> None:
+            if progress_callback is None:
+                return
+            try:
+                progress_callback(stored_count, len(images), figure_label)
+            except Exception as cb_exc:  # never let callbacks break extraction
+                logger.debug("image progress_callback raised, ignoring", error=str(cb_exc))
 
+        if resumed:
+            _report(None)
+
+        async def _store(row: SourceImage, figure_label: str) -> None:
+            nonlocal stored_count
+            async with db_lock:
+                session.add(row)
+                # Commit per image so /index-status reflects progress live and so a
+                # hang on a later image doesn't lose earlier work (#2029).
+                await session.commit()
+                stored_count += 1
+                _report(figure_label)
+
+        async def _process_one(idx: int, img: Any) -> None:
             figure_label = img.figure_number or str(idx)
             safe_label = figure_label.replace(" ", "_").replace(".", "_")
             readable_name = pdf_path.stem.replace("_", " ")
@@ -664,16 +783,17 @@ class RAGPipeline:
 
             # Cross-course image dedup: reuse existing storage + computed fields.
             if img.image_hash:
-                donor_result = await session.execute(
-                    select(SourceImage)
-                    .where(SourceImage.image_hash == img.image_hash)
-                    # Prefer a donor that already carries a French caption so we
-                    # don't clone NULL locales (which silently fall back to the
-                    # English caption on the frontend). NULLs sort last. (#2428)
-                    .order_by(SourceImage.caption_fr.is_(None))
-                    .limit(1)
-                )
-                donor_img = donor_result.scalar_one_or_none()
+                async with db_lock:
+                    donor_result = await session.execute(
+                        select(SourceImage)
+                        .where(SourceImage.image_hash == img.image_hash)
+                        # Prefer a donor that already carries a French caption so we
+                        # don't clone NULL locales (which silently fall back to the
+                        # English caption on the frontend). NULLs sort last. (#2428)
+                        .order_by(SourceImage.caption_fr.is_(None))
+                        .limit(1)
+                    )
+                    donor_img = donor_result.scalar_one_or_none()
                 if donor_img is not None:
                     # A donor row can point at a binary that was never persisted
                     # (a dead reference — #2605). Cloning its storage_key would
@@ -702,7 +822,7 @@ class RAGPipeline:
                                 source=source,
                                 error=str(exc),
                             )
-                            continue
+                            return
                         healed_key = key
                         # The donor's FR variant is almost certainly dead too;
                         # keep it only if its object actually exists, else drop
@@ -775,24 +895,14 @@ class RAGPipeline:
                             image_type=cloned_img.image_type,
                             source=source,
                         )
-                    session.add(cloned_img)
-                    await session.commit()
-                    stored_count += 1
+                    await _store(cloned_img, figure_label)
                     logger.debug(
                         "Reused image from donor — skipped MinIO upload and Claude API",
                         source=source,
                         image_hash=img.image_hash,
                         figure=img.figure_number,
                     )
-                    if progress_callback is not None:
-                        try:
-                            progress_callback(stored_count, len(images), figure_label)
-                        except Exception as cb_exc:
-                            logger.debug(
-                                "image progress_callback raised, ignoring",
-                                error=str(cb_exc),
-                            )
-                    continue
+                    return
 
             try:
                 storage_url = await storage.upload_bytes(
@@ -807,7 +917,7 @@ class RAGPipeline:
                     source=source,
                     error=str(exc),
                 )
-                continue
+                return
 
             # Read the real caption from the image + detect body-text crops
             # (#2435). The PyMuPDF extractor often leaves caption empty (the
@@ -831,36 +941,33 @@ class RAGPipeline:
                     error=str(exc),
                 )
 
-            caption_text = " ".join(filter(None, [img.caption, img.surrounding_text]))
-            embedding: list[float] | None = None
-            if caption_text.strip():
+            # The caption embedding, the FR/EN caption translation and the
+            # classification (+ FR re-derivation) only depend on the caption read
+            # above, not on each other: run them together (#2781).
+            async def _embed() -> list[float] | None:
+                caption_text = " ".join(filter(None, [img.caption, img.surrounding_text]))
+                if not caption_text.strip():
+                    return None
                 try:
-                    embedding = await self.embedding_service.generate_embedding(caption_text)
+                    return await self.embedding_service.generate_embedding(caption_text)
                 except Exception as exc:
                     logger.warning(
                         "Failed to generate caption embedding, storing without embedding",
                         source=source,
                         error=str(exc),
                     )
+                    return None
 
-            caption_fr, caption_en, alt_text_fr, alt_text_en = await self._translate_figure_locales(
-                caption=img.caption,
-                surrounding_text=img.surrounding_text,
-                figure_number=img.figure_number,
-                image_type=img.image_type,
-                source=source,
-            )
-
-            figure_kind: str | None = None
-            if vision_body_text or img.is_text_dominant:
-                # This crop is page text, not a figure — either the vision
-                # caption reader said so (#2435) or the geometric extractor
-                # heuristic flagged it (#2502, the vision-free path that works
-                # when ENABLE_FIGURE_VISION is off). Tag it so the retriever
-                # excludes it and purge_body_text_figures (#2431) can remove it;
-                # skip the extra classification call.
-                figure_kind = "body_text"
-            else:
+            async def _classify_and_localize() -> tuple[str | None, str | None, str | None]:
+                if vision_body_text or img.is_text_dominant:
+                    # This crop is page text, not a figure — either the vision
+                    # caption reader said so (#2435) or the geometric extractor
+                    # heuristic flagged it (#2502, the vision-free path that works
+                    # when ENABLE_FIGURE_VISION is off). Tag it so the retriever
+                    # excludes it and purge_body_text_figures (#2431) can remove it;
+                    # skip the extra classification call.
+                    return "body_text", None, None
+                figure_kind: str | None = None
                 try:
                     classification = await classify_figure(image_bytes=img.image_bytes)
                     figure_kind = classification.kind
@@ -871,40 +978,35 @@ class RAGPipeline:
                         figure_number=img.figure_number,
                         error=str(exc),
                     )
-
-            storage_key_fr: str | None = None
-            storage_url_fr: str | None = None
-            if figure_kind == "clean_flowchart":
-                try:
-                    structure = await extract_flowchart_structure(image_bytes=img.image_bytes)
-                    translated = await translate_structure(structure, target_lang="fr")
-                    svg_bytes = render_svg(translated)
-                    svg_key = (
-                        f"source-images/{prefix}/{readable_name}/"
-                        f"{img.page_number}_{safe_label}.fr.svg"
-                    )
-                    storage_url_fr = await storage.upload_bytes(
-                        key=svg_key,
-                        data=svg_bytes,
-                        content_type="image/svg+xml",
-                    )
-                    storage_key_fr = svg_key
-                except Exception as exc:
-                    logger.warning(
-                        "Failed to re-derive flowchart as FR SVG, leaving fr variant NULL",
-                        source=source,
-                        figure_number=img.figure_number,
-                        error=str(exc),
-                    )
-            elif figure_kind == "complex_diagram":
-                try:
-                    positions = await extract_label_positions(image_bytes=img.image_bytes)
-                    if not positions.labels:
-                        # Vision found no text labels — treat as a photo so
-                        # Phase 1 caption translation covers it and the
-                        # overlay backfill doesn't re-process this row.
-                        figure_kind = "photo"
-                    else:
+                svg_key = (
+                    f"source-images/{prefix}/{readable_name}/{img.page_number}_{safe_label}.fr.svg"
+                )
+                if figure_kind == "clean_flowchart":
+                    try:
+                        structure = await extract_flowchart_structure(image_bytes=img.image_bytes)
+                        translated = await translate_structure(structure, target_lang="fr")
+                        svg_bytes = render_svg(translated)
+                        url_fr = await storage.upload_bytes(
+                            key=svg_key,
+                            data=svg_bytes,
+                            content_type="image/svg+xml",
+                        )
+                        return figure_kind, svg_key, url_fr
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to re-derive flowchart as FR SVG, leaving fr variant NULL",
+                            source=source,
+                            figure_number=img.figure_number,
+                            error=str(exc),
+                        )
+                elif figure_kind == "complex_diagram":
+                    try:
+                        positions = await extract_label_positions(image_bytes=img.image_bytes)
+                        if not positions.labels:
+                            # Vision found no text labels — treat as a photo so
+                            # Phase 1 caption translation covers it and the
+                            # overlay backfill doesn't re-process this row.
+                            return "photo", None, None
                         translated_positions = await translate_labels(positions, target_lang="fr")
                         svg_bytes = render_overlay_svg(
                             image_bytes=img.image_bytes,
@@ -912,23 +1014,37 @@ class RAGPipeline:
                             height_px=img.height or 768,
                             labels=translated_positions,
                         )
-                        svg_key = (
-                            f"source-images/{prefix}/{readable_name}/"
-                            f"{img.page_number}_{safe_label}.fr.svg"
-                        )
-                        storage_url_fr = await storage.upload_bytes(
+                        url_fr = await storage.upload_bytes(
                             key=svg_key,
                             data=svg_bytes,
                             content_type="image/svg+xml",
                         )
-                        storage_key_fr = svg_key
-                except Exception as exc:
-                    logger.warning(
-                        "Failed to build FR overlay for complex_diagram, leaving fr variant NULL",
-                        source=source,
-                        figure_number=img.figure_number,
-                        error=str(exc),
-                    )
+                        return figure_kind, svg_key, url_fr
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to build FR overlay for complex_diagram, "
+                            "leaving fr variant NULL",
+                            source=source,
+                            figure_number=img.figure_number,
+                            error=str(exc),
+                        )
+                return figure_kind, None, None
+
+            (
+                embedding,
+                (caption_fr, caption_en, alt_text_fr, alt_text_en),
+                (figure_kind, storage_key_fr, storage_url_fr),
+            ) = await asyncio.gather(
+                _embed(),
+                self._translate_figure_locales(
+                    caption=img.caption,
+                    surrounding_text=img.surrounding_text,
+                    figure_number=img.figure_number,
+                    image_type=img.image_type,
+                    source=source,
+                ),
+                _classify_and_localize(),
+            )
 
             db_image = SourceImage(
                 id=uuid4(),
@@ -960,27 +1076,43 @@ class RAGPipeline:
                 alt_text_en=alt_text_en,
                 figure_kind=figure_kind,
             )
+            await _store(db_image, figure_label)
 
-            session.add(db_image)
-            # Commit per image so /index-status reflects progress live and
-            # so a hang on a later image doesn't lose previously-extracted
-            # work. Was a single batch commit at end-of-PDF (#2029).
-            await session.commit()
-            stored_count += 1
+        concurrency = _image_concurrency()
+        semaphore = asyncio.Semaphore(concurrency)
+        stopped = False
 
-            if progress_callback is not None:
-                try:
-                    progress_callback(stored_count, len(images), figure_label)
-                except Exception as cb_exc:  # never let callbacks break extraction
-                    logger.debug(
-                        "image progress_callback raised, ignoring",
-                        error=str(cb_exc),
+        async def _guarded(idx: int, img: Any) -> None:
+            nonlocal stopped
+            async with semaphore:
+                # Out of time budget: stop between images (never mid-image) and fall
+                # through to the linker so what was stored is still usable (#2659).
+                if stopped:
+                    return
+                if should_stop is not None and should_stop():
+                    stopped = True
+                    logger.warning(
+                        "Stopping image processing early — time budget exhausted",
+                        source=source,
+                        pdf_path=str(pdf_path),
+                        stored=stored_count,
                     )
+                    return
+                await _process_one(idx, img)
 
-        logger.info("Stored source images", source=source, count=stored_count)
+        await _run_all_or_raise([_guarded(idx, img) for idx, img in to_process])
 
-        links = await linker.link_images_to_chunks(source, session)
-        await session.commit()
+        logger.info(
+            "Stored source images",
+            source=source,
+            count=stored_count,
+            kept=resumed,
+            concurrency=concurrency,
+        )
+
+        async with db_lock:
+            links = await linker.link_images_to_chunks(source, session)
+            await session.commit()
         logger.info("Linked images to chunks", source=source, links=links)
 
         return stored_count
