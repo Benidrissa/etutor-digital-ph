@@ -296,6 +296,36 @@ async def _require_indexed_sources(course: Course, db) -> None:
         )
 
 
+_PART_SUFFIX_RE = re.compile(r"_part(\d+)$")
+
+
+async def _donor_parts(db, donor: CourseResource) -> list[CourseResource]:
+    """Every extracted part of the donor's document, in part order.
+
+    ``extract_course_resource`` splits a PDF over ``upload-max-pdf-chars`` into
+    ``<stem>_part1..N`` rows sharing ``parent_filename``. A donor without a
+    parent is a single row.
+    """
+    if not donor.parent_filename:
+        return [donor]
+    result = await db.execute(
+        select(CourseResource).where(
+            CourseResource.course_id == donor.course_id,
+            CourseResource.parent_filename == donor.parent_filename,
+            CourseResource.extraction_status == EXTRACTION_STATUS_DONE,
+        )
+    )
+    parts = list(result.scalars().all())
+    if not parts:
+        return [donor]
+
+    def _part_number(res: CourseResource) -> int:
+        match = _PART_SUFFIX_RE.search(res.filename or "")
+        return int(match.group(1)) if match else 0
+
+    return sorted(parts, key=_part_number)
+
+
 async def _require_extracted_sources(course: Course, db) -> None:
     """Refuse AI generation when no extracted source text exists for the course.
 
@@ -353,6 +383,49 @@ async def _chunk_attribution(
     return by_resource, has_unlinked
 
 
+# A resource whose extracted body text is shorter than this is treated as having
+# no usable text — typically a scanned PDF with no text layer (#2787).
+_MIN_BODY_TEXT_CHARS = 200
+# extract_course_resource prefixes the text with the PDF outline, if any.
+_TOC_HEADER = "TABLE OF CONTENTS:"
+_CONTENT_MARKER = "\n\nCONTENT:\n"
+# Above this many characters a resource has body text whatever its outline
+# (the outline header is capped at 100 lines).
+_SURELY_HAS_TEXT_CHARS = 20_000
+
+
+def _body_text_chars(raw_text: str | None) -> int:
+    """Characters of extracted page text, outline header excluded."""
+    if not raw_text:
+        return 0
+    if raw_text.startswith(_TOC_HEADER):
+        _, marker, body = raw_text.partition(_CONTENT_MARKER)
+        if marker:
+            return len(body.strip())
+    return len(raw_text.strip())
+
+
+def _has_body_text(raw_text: str | None) -> bool:
+    return _body_text_chars(raw_text) >= _MIN_BODY_TEXT_CHARS
+
+
+def _has_body_text_sql():
+    """SQL twin of ``_has_body_text`` that only reads raw_text for short resources."""
+    from sqlalchemy import case
+
+    body_chars = case(
+        (
+            CourseResource.raw_text.like(f"{_TOC_HEADER}%"),
+            func.length(func.btrim(func.split_part(CourseResource.raw_text, _CONTENT_MARKER, 2))),
+        ),
+        else_=func.length(func.btrim(CourseResource.raw_text)),
+    )
+    return case(
+        (func.coalesce(CourseResource.char_count, 0) > _SURELY_HAS_TEXT_CHARS, True),
+        else_=func.coalesce(body_chars, 0) >= _MIN_BODY_TEXT_CHARS,
+    )
+
+
 def _source_index_coverage(
     resources: list[tuple[uuid.UUID, str, str | None, str | None, bool]],
     chunks_by_resource: dict[uuid.UUID, int],
@@ -399,9 +472,9 @@ async def _unindexed_source_names(course: Course, db) -> list[str]:
             CourseResource.filename,
             CourseResource.parent_filename,
             CourseResource.extraction_status,
-            # char_count first: COALESCE stops there, so raw_text is only
-            # detoasted for legacy rows without a count.
-            func.coalesce(CourseResource.char_count, func.length(CourseResource.raw_text), 0) > 0,
+            # Page text, not just the outline header: a scanned PDF can't be
+            # indexed, so it isn't an "unindexed" source a re-run would fix (#2787).
+            _has_body_text_sql(),
         )
         .where(CourseResource.course_id == course.id)
         .order_by(CourseResource.extracted_at)
@@ -1762,7 +1835,10 @@ async def get_rag_index_status(
         "unindexed_sources": await _unindexed_source_names(course, db),
     }
 
-    effective_task_id = task_id or course.indexation_task_id
+    # Prefer the course's live run over the id the wizard started with: a
+    # finished run may have handed the course to a follow-up run for files that
+    # arrived meanwhile (#2787), and the wizard must not stop polling too early.
+    effective_task_id = course.indexation_task_id or task_id
     if effective_task_id:
         task_result = AsyncResult(effective_task_id)
         state, meta = _safe_task_meta(task_result)
@@ -2009,6 +2085,7 @@ async def list_course_resources(
         .order_by(CourseResource.extracted_at)
     )
     db_resources = list(db_resources_result.scalars().all())
+    has_text = {r.id: _has_body_text(r.raw_text) for r in db_resources}
 
     # Per-resource indexed-chunk counts in one grouped query (mirrors the
     # aggregate count in /index-status). Legacy chunks with NULL
@@ -2016,7 +2093,7 @@ async def list_course_resources(
     chunks_by_resource, has_unlinked = await _chunk_attribution(db, course.rag_collection_id)
     coverage = _source_index_coverage(
         [
-            (r.id, r.filename, r.parent_filename, r.extraction_status, bool(r.raw_text))
+            (r.id, r.filename, r.parent_filename, r.extraction_status, has_text[r.id])
             for r in db_resources
         ],
         chunks_by_resource,
@@ -2050,6 +2127,9 @@ async def list_course_resources(
                 ),
                 "extraction_status": r.extraction_status,
                 "char_count": r.char_count,
+                # False once extraction is done but found no page text — a
+                # scanned PDF the course can't use (#2787).
+                "has_text": has_text[r.id],
                 "chunks_indexed": chunks_by_resource.get(r.id, 0),
                 # Accounts for split parts sharing one file's chunks (#2663).
                 "indexed": coverage[r.id],
@@ -2134,21 +2214,40 @@ async def upload_course_resource(
         course_dir.mkdir(parents=True, exist_ok=True)
         (course_dir / safe_name).write_bytes(data)
 
-        resource = CourseResource(
-            course_id=course_id,
-            filename=Path(safe_name).stem,
-            parent_filename=donor.parent_filename,
-            raw_text=donor.raw_text,
-            toc_json=donor.toc_json,
-            char_count=donor.char_count,
-            content_hash=donor.content_hash,
-            file_hash=file_hash,
-            summary_text=donor.summary_text,
-            summary_model=donor.summary_model,
-            summary_status=donor.summary_status,
-            extraction_status=EXTRACTION_STATUS_DONE,
-        )
-        db.add(resource)
+        new_stem = Path(safe_name).stem
+        donor_parts = await _donor_parts(db, donor)
+        if len(donor_parts) > 1:
+            # A large PDF is stored as one row per part, and only part 1 carries
+            # file_hash. Copy every part, renamed after this upload the way
+            # extract_course_resource names them, or the course only gets part
+            # 1's text (#2780).
+            copies = [
+                (f"{new_stem}_part{n}", new_stem, part)
+                for n, part in enumerate(donor_parts, start=1)
+            ]
+        else:
+            copies = [(new_stem, donor.parent_filename, donor)]
+
+        created: list[CourseResource] = []
+        for idx, (filename, parent_filename, source) in enumerate(copies):
+            created.append(
+                CourseResource(
+                    course_id=course_id,
+                    filename=filename,
+                    parent_filename=parent_filename,
+                    raw_text=source.raw_text,
+                    toc_json=source.toc_json,
+                    char_count=source.char_count,
+                    content_hash=source.content_hash,
+                    file_hash=file_hash if idx == 0 else None,
+                    summary_text=source.summary_text,
+                    summary_model=source.summary_model,
+                    summary_status=source.summary_status,
+                    extraction_status=EXTRACTION_STATUS_DONE,
+                )
+            )
+        db.add_all(created)
+        resource = created[0]
         if course.creation_step == "upload":
             course.creation_step = "info"
         await db.commit()

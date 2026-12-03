@@ -158,6 +158,79 @@ def finalize_indexation_state(
         )
 
 
+def files_added_during_run(course_id: str | None, retval: dict | None) -> list[str]:
+    """PDFs on disk now that the finished run did not know about when it started.
+
+    In the AI wizard files upload one after another and the first extraction
+    starts indexation, which only sees the PDFs on disk at that moment. A file
+    finishing its upload later has its own extraction skip indexation (one is
+    already running). See #2787.
+    """
+    if not course_id:
+        return []
+    course_dir = UPLOAD_DIR / course_id
+    if not course_dir.exists():
+        return []
+    known = set((retval or {}).get("known_files") or [])
+    return sorted(p.name for p in course_dir.glob("*.pdf") if p.name not in known)
+
+
+def dispatch_follow_up(
+    course_id: str, rag_collection_id: str, previous_task_id: str, files: list[str]
+) -> str | None:
+    """Start an indexation run for ``files`` only, if this run still owns the course.
+
+    The course's ``indexation_task_id`` is moved to the new run before it is
+    queued, and only when it still points at ``previous_task_id`` — cancelling
+    or restarting indexation moves or clears it, so nothing is dispatched then.
+    ``creation_step`` is left as is: in the AI wizard it is often ``generating``
+    by now (the admin starts the syllabus while indexation runs). Returns the
+    new task id, or None.
+    """
+    try:
+        from sqlalchemy import create_engine, text
+        from sqlalchemy.orm import Session
+
+        from app.infrastructure.config.settings import settings
+
+        new_task_id = str(uuid.uuid4())
+        engine = create_engine(settings.database_url_sync, pool_pre_ping=True)
+        try:
+            with Session(engine) as session:
+                claimed = session.execute(
+                    text(
+                        "UPDATE courses SET indexation_task_id = :new"
+                        " WHERE id = :cid AND indexation_task_id = :old"
+                    ),
+                    {"new": new_task_id, "cid": course_id, "old": previous_task_id},
+                ).rowcount
+                session.commit()
+        finally:
+            engine.dispose()
+        if not claimed:
+            return None
+        index_course_resources.apply_async(
+            args=[course_id, rag_collection_id],
+            kwargs={"only_files": files},
+            task_id=new_task_id,
+        )
+        logger.info(
+            "Indexing files that arrived during the previous run",
+            course_id=course_id,
+            files=files,
+            task_id=new_task_id,
+        )
+        return new_task_id
+    except Exception as exc:
+        logger.warning(
+            "Could not start the follow-up indexation",
+            course_id=course_id,
+            files=files,
+            error=str(exc),
+        )
+        return None
+
+
 class RAGTask(Task):
     """Base task for RAG indexation. Owns the lifecycle of
     ``(creation_step, indexation_task_id)`` so terminal exits — success,
@@ -169,6 +242,15 @@ class RAGTask(Task):
     def on_success(self, retval, task_id, args, kwargs):
         course_id = args[0] if args else kwargs.get("course_id")
         logger.info("RAG indexation completed", task_id=task_id, course_id=course_id)
+        rag_collection_id = args[1] if len(args) > 1 else kwargs.get("rag_collection_id")
+        late_files = files_added_during_run(course_id, retval)
+        # Hand the course to a run for those files instead of finalizing (#2787).
+        if (
+            late_files
+            and rag_collection_id
+            and dispatch_follow_up(course_id, rag_collection_id, task_id, late_files)
+        ):
+            return
         finalize_indexation_state(course_id, transition=("indexing", "indexed"))
 
     def on_failure(self, exc, task_id, args, kwargs, einfo):
@@ -197,7 +279,10 @@ class RAGTask(Task):
     base=RAGTask,
     autoretry_for=(Exception,),
     retry_kwargs={"max_retries": 2, "countdown": 60},
-    rate_limit="6/h",
+    # No rate_limit: Celery enforces it per worker with a one-token bucket, so
+    # "6/h" held any second indexation (another course, a retry) for up to 10
+    # minutes. A course can't run twice anyway — indexation_task_id guards it
+    # (#2781).
     time_limit=3600,
     soft_time_limit=3300,
     # ignore_result must stay False (the global default). With ignore_result=True
@@ -210,11 +295,17 @@ class RAGTask(Task):
     # for exactly this reason; do not re-add the override here.
     acks_late=False,  # Acknowledge immediately to prevent duplicate dispatch
 )
-def index_course_resources(self, course_id: str, rag_collection_id: str) -> dict:
+def index_course_resources(
+    self, course_id: str, rag_collection_id: str, only_files: list[str] | None = None
+) -> dict:
     """Index uploaded PDFs for a course into pgvector.
 
     This runs synchronously in a Celery worker. We use asyncio.run()
     to call the async RAG pipeline from the sync Celery context.
+
+    ``only_files``: index just these PDF names (a follow-up run for files that
+    arrived while the previous run was going, #2787). DB-only resources are
+    left alone in that case.
     """
     import asyncio
 
@@ -229,6 +320,11 @@ def index_course_resources(self, course_id: str, rag_collection_id: str) -> dict
 
     course_dir = UPLOAD_DIR / course_id
     pdf_files = list(course_dir.glob("*.pdf")) if course_dir.exists() else []
+    # Every PDF this run knew about at its start, so on_success can tell which
+    # files arrived later and need their own run (#2787).
+    known_files = sorted(p.name for p in pdf_files)
+    if only_files is not None:
+        pdf_files = [p for p in pdf_files if p.name in set(only_files)]
 
     # Always load DB resources. file_hash-deduped uploads carry raw_text + a
     # donor content_hash but write no file to disk, so the disk-glob path would
@@ -253,7 +349,9 @@ def index_course_resources(self, course_id: str, rag_collection_id: str) -> dict
     finally:
         _eng.dispose()
 
-    db_only_resources = _db_only_resources(pdf_files, all_db_resources)
+    db_only_resources = (
+        [] if only_files is not None else _db_only_resources(pdf_files, all_db_resources)
+    )
 
     if not pdf_files and not db_only_resources:
         self.update_state(
@@ -268,6 +366,7 @@ def index_course_resources(self, course_id: str, rag_collection_id: str) -> dict
             "status": "failed",
             "error": f"No resource directory found: {course_dir}",
             "chunks_stored": 0,
+            "known_files": known_files,
         }
 
     estimated_seconds = (
@@ -770,6 +869,7 @@ def index_course_resources(self, course_id: str, rag_collection_id: str) -> dict
             **totals,
             "files_processed": files_done,
             "rag_collection_id": rag_collection_id,
+            "known_files": known_files,
             **report,
         }
 

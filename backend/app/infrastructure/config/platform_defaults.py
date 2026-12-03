@@ -486,6 +486,17 @@ SETTING_DEFINITIONS: list[SettingDef] = [
         {"min": 3, "max": 30},
     ),
     SettingDef(
+        "rag-image-concurrency",
+        "ai",
+        4,
+        "integer",
+        "Figures indexed in parallel",
+        "Figures of one PDF processed at the same time during indexation (each makes "
+        "several AI calls). Lower it if the vision/translation provider returns rate-limit "
+        "errors.",
+        {"min": 1, "max": 16},
+    ),
+    SettingDef(
         "ai-rag-flashcard-top-k",
         "ai",
         12,

@@ -270,14 +270,18 @@ class TestProcessImagesShortCircuit:
         assert result == 4
         # The whole point: no PyMuPDF extraction was constructed/run.
         Extractor.assert_not_called()
-        self.pipeline.clear_resource_images.assert_awaited_once()
+        # The clone replaces the resource's rows — cleared only once a live
+        # donor is found, so a miss leaves them for the resume path (#2781).
+        assert self.pipeline.clone_images_from_donor.await_args.kwargs["clear_existing"] is True
 
     @pytest.mark.asyncio
     async def test_cache_miss_falls_through_to_extraction(self):
         """No donor → clone returns None → full extraction path runs (0 images here)."""
         self.pipeline.clear_resource_images = AsyncMock(return_value=0)
         self.pipeline.clone_images_from_donor = AsyncMock(return_value=None)
-        session = MagicMock()
+        session = AsyncMock()
+        session.execute.return_value = MagicMock()
+        session.execute.return_value.scalars.return_value.all.return_value = []
 
         extractor = MagicMock()
         extractor.extract_images_from_pdf.return_value = []
