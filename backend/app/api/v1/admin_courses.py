@@ -383,6 +383,49 @@ async def _chunk_attribution(
     return by_resource, has_unlinked
 
 
+# A resource whose extracted body text is shorter than this is treated as having
+# no usable text — typically a scanned PDF with no text layer (#2787).
+_MIN_BODY_TEXT_CHARS = 200
+# extract_course_resource prefixes the text with the PDF outline, if any.
+_TOC_HEADER = "TABLE OF CONTENTS:"
+_CONTENT_MARKER = "\n\nCONTENT:\n"
+# Above this many characters a resource has body text whatever its outline
+# (the outline header is capped at 100 lines).
+_SURELY_HAS_TEXT_CHARS = 20_000
+
+
+def _body_text_chars(raw_text: str | None) -> int:
+    """Characters of extracted page text, outline header excluded."""
+    if not raw_text:
+        return 0
+    if raw_text.startswith(_TOC_HEADER):
+        _, marker, body = raw_text.partition(_CONTENT_MARKER)
+        if marker:
+            return len(body.strip())
+    return len(raw_text.strip())
+
+
+def _has_body_text(raw_text: str | None) -> bool:
+    return _body_text_chars(raw_text) >= _MIN_BODY_TEXT_CHARS
+
+
+def _has_body_text_sql():
+    """SQL twin of ``_has_body_text`` that only reads raw_text for short resources."""
+    from sqlalchemy import case
+
+    body_chars = case(
+        (
+            CourseResource.raw_text.like(f"{_TOC_HEADER}%"),
+            func.length(func.btrim(func.split_part(CourseResource.raw_text, _CONTENT_MARKER, 2))),
+        ),
+        else_=func.length(func.btrim(CourseResource.raw_text)),
+    )
+    return case(
+        (func.coalesce(CourseResource.char_count, 0) > _SURELY_HAS_TEXT_CHARS, True),
+        else_=func.coalesce(body_chars, 0) >= _MIN_BODY_TEXT_CHARS,
+    )
+
+
 def _source_index_coverage(
     resources: list[tuple[uuid.UUID, str, str | None, str | None, bool]],
     chunks_by_resource: dict[uuid.UUID, int],
@@ -429,9 +472,9 @@ async def _unindexed_source_names(course: Course, db) -> list[str]:
             CourseResource.filename,
             CourseResource.parent_filename,
             CourseResource.extraction_status,
-            # char_count first: COALESCE stops there, so raw_text is only
-            # detoasted for legacy rows without a count.
-            func.coalesce(CourseResource.char_count, func.length(CourseResource.raw_text), 0) > 0,
+            # Page text, not just the outline header: a scanned PDF can't be
+            # indexed, so it isn't an "unindexed" source a re-run would fix (#2787).
+            _has_body_text_sql(),
         )
         .where(CourseResource.course_id == course.id)
         .order_by(CourseResource.extracted_at)
@@ -1792,7 +1835,10 @@ async def get_rag_index_status(
         "unindexed_sources": await _unindexed_source_names(course, db),
     }
 
-    effective_task_id = task_id or course.indexation_task_id
+    # Prefer the course's live run over the id the wizard started with: a
+    # finished run may have handed the course to a follow-up run for files that
+    # arrived meanwhile (#2787), and the wizard must not stop polling too early.
+    effective_task_id = course.indexation_task_id or task_id
     if effective_task_id:
         task_result = AsyncResult(effective_task_id)
         state, meta = _safe_task_meta(task_result)
@@ -2039,6 +2085,7 @@ async def list_course_resources(
         .order_by(CourseResource.extracted_at)
     )
     db_resources = list(db_resources_result.scalars().all())
+    has_text = {r.id: _has_body_text(r.raw_text) for r in db_resources}
 
     # Per-resource indexed-chunk counts in one grouped query (mirrors the
     # aggregate count in /index-status). Legacy chunks with NULL
@@ -2046,7 +2093,7 @@ async def list_course_resources(
     chunks_by_resource, has_unlinked = await _chunk_attribution(db, course.rag_collection_id)
     coverage = _source_index_coverage(
         [
-            (r.id, r.filename, r.parent_filename, r.extraction_status, bool(r.raw_text))
+            (r.id, r.filename, r.parent_filename, r.extraction_status, has_text[r.id])
             for r in db_resources
         ],
         chunks_by_resource,
@@ -2080,6 +2127,9 @@ async def list_course_resources(
                 ),
                 "extraction_status": r.extraction_status,
                 "char_count": r.char_count,
+                # False once extraction is done but found no page text — a
+                # scanned PDF the course can't use (#2787).
+                "has_text": has_text[r.id],
                 "chunks_indexed": chunks_by_resource.get(r.id, 0),
                 # Accounts for split parts sharing one file's chunks (#2663).
                 "indexed": coverage[r.id],

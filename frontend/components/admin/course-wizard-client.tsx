@@ -165,7 +165,11 @@ function AttachedResources({
                 <p className="truncate text-xs font-medium">{f.name}</p>
                 <p className="text-xs text-muted-foreground">{formatBytes(f.size_bytes)}</p>
               </div>
-              <SourceStatusBadge status={f.extraction_status} chunks={f.chunks_indexed} />
+              <SourceStatusBadge
+                status={f.extraction_status}
+                chunks={f.chunks_indexed}
+                hasText={f.has_text}
+              />
             </div>
           ))}
         </div>

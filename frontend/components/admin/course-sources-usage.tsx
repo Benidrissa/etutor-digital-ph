@@ -80,7 +80,11 @@ export function CourseSourcesUsage({
   // `indexed`, not chunks_indexed === 0: split parts share one file's chunks
   // credited to a single part, so their own count is 0 when indexed (#2663).
   const dropped = sources.filter(
-    (s) => s.extraction_status === "failed" || s.indexed === false
+    (s) =>
+      s.extraction_status === "failed" ||
+      s.indexed === false ||
+      // Scanned PDF: extracted, but no text the course can use (#2787).
+      (s.extraction_status === "done" && s.has_text === false)
   );
 
   return (
@@ -105,6 +109,7 @@ export function CourseSourcesUsage({
               status={s.extraction_status}
               chunks={s.chunks_indexed}
               indexed={s.indexed}
+              hasText={s.has_text}
             />
           </li>
         ))}
