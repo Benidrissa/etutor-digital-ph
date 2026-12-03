@@ -106,6 +106,7 @@ export function useCourseResourceUpload(
           status: "uploaded" as const,
           extraction_status: f.extraction_status,
           chunks_indexed: f.chunks_indexed,
+          has_text: f.has_text,
         }));
         setFiles((prev) => {
           const localNames = new Set(prev.map((f) => f.name));

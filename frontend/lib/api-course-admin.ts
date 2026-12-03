@@ -25,6 +25,8 @@ export interface UploadedFile {
   // Count of DocumentChunk rows tied to this resource — the definitive
   // "this source is actually used in RAG" signal (>0 used, 0 not used).
   chunks_indexed?: number;
+  // false = extracted but no page text found (scanned PDF): unusable (#2787).
+  has_text?: boolean;
 }
 
 // Per-source status as returned by GET /admin/courses/{id}/resources. The
@@ -42,6 +44,8 @@ export interface CourseResourceStatus {
   // split parts whose shared file's chunks were credited to a sibling part.
   // null = nothing to index, or can't tell (legacy chunks without a source). #2663
   indexed?: boolean | null;
+  // false = extracted but no page text found (scanned PDF): unusable (#2787).
+  has_text?: boolean;
   on_disk: boolean;
 }
 

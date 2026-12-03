@@ -1901,7 +1901,8 @@
         "usedChunks": "{count, plural, one {# fragment indexé} other {# fragments indexés}}",
         "notIndexed": "Extrait, non indexé",
         "indexed": "Indexé",
-        "extracted": "Extrait"
+        "extracted": "Extrait",
+        "noText": "Aucun texte trouvé (PDF scanné ?) — non utilisé"
       },
       "sourcesUsage": {
         "title": "Sources utilisées par le cours",

@@ -16,15 +16,19 @@ import type { ExtractionStatus } from "@/lib/api-course-admin";
  * `indexed` (from /resources) overrides a 0 count: true = a split part whose
  * shared file's chunks were credited to a sibling part, null = can't tell
  * (legacy chunks without a source). #2663
+ * `hasText` false = extraction found no page text (a scanned PDF): the source
+ * can't be used and re-indexing won't change that. #2787
  */
 export function SourceStatusBadge({
   status,
   chunks,
   indexed,
+  hasText,
 }: {
   status?: ExtractionStatus;
   chunks?: number;
   indexed?: boolean | null;
+  hasText?: boolean;
 }) {
   const t = useTranslations("AdminCourses.wizard.sourceStatus");
 
@@ -42,6 +46,15 @@ export function SourceStatusBadge({
       <span className="flex items-center gap-1 text-xs text-muted-foreground">
         <div className="h-3 w-3 animate-spin rounded-full border-2 border-muted-foreground border-t-transparent" />
         {t("extracting")}
+      </span>
+    );
+  }
+
+  if (status === "done" && hasText === false) {
+    return (
+      <span className="flex items-center gap-1 text-xs font-medium text-amber-700 dark:text-amber-400">
+        <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+        {t("noText")}
       </span>
     );
   }
