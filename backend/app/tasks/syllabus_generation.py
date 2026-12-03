@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+import time
 import uuid
 
 import structlog
@@ -11,6 +12,28 @@ from sqlalchemy import delete, select, text
 from app.tasks.celery_app import celery_app
 
 logger = structlog.get_logger(__name__)
+
+# How long syllabus generation waits for uploads still being extracted, and how
+# often it checks. Matches extract_course_resource's hard time limit. See #2780.
+_EXTRACTION_WAIT_SECONDS = 600
+_EXTRACTION_POLL_SECONDS = 5
+
+# Parallel summarization calls when sources exceed the context budget (#2780).
+_SUMMARY_CONCURRENCY = 3
+
+
+def _pending_extraction(resources: list) -> list:
+    """Resources whose text extraction has not finished yet."""
+    from app.domain.models.course_resource import (
+        EXTRACTION_STATUS_EXTRACTING,
+        EXTRACTION_STATUS_PENDING,
+    )
+
+    return [
+        r
+        for r in resources
+        if r.extraction_status in (EXTRACTION_STATUS_PENDING, EXTRACTION_STATUS_EXTRACTING)
+    ]
 
 
 def _normalize_module_hours(module_dicts: list[dict], target_hours: int) -> None:
@@ -218,25 +241,49 @@ def generate_course_syllabus(
         from app.infrastructure.config.settings import settings as _settings
 
         _resources_for_summarization: list[CourseResource] = []
-        _sync_engine = create_engine(
-            _settings.database_url_sync,
-            pool_pre_ping=True,
-            pool_size=2,
-            max_overflow=0,
-        )
-        try:
-            with Session(_sync_engine) as _session:
-                existing_resources = (
-                    _session.execute(
-                        select(CourseResource).where(
-                            CourseResource.course_id == uuid.UUID(course_id)
+
+        def _load_resources() -> list[CourseResource]:
+            _sync_engine = create_engine(
+                _settings.database_url_sync,
+                pool_pre_ping=True,
+                pool_size=2,
+                max_overflow=0,
+            )
+            try:
+                with Session(_sync_engine) as _session:
+                    return list(
+                        _session.execute(
+                            select(CourseResource).where(
+                                CourseResource.course_id == uuid.UUID(course_id)
+                            )
                         )
+                        .scalars()
+                        .all()
                     )
-                    .scalars()
-                    .all()
-                )
-        finally:
-            _sync_engine.dispose()
+            finally:
+                _sync_engine.dispose()
+
+        existing_resources = _load_resources()
+
+        # Uploads extract in their own tasks; a file still pending has no text
+        # yet and would silently be left out of the syllabus. Wait for them
+        # (bounded by the extraction task's own time limit), then go on with
+        # whatever is extracted. See #2780.
+        _wait_deadline = time.monotonic() + _EXTRACTION_WAIT_SECONDS
+        while _pending_extraction(existing_resources) and time.monotonic() < _wait_deadline:
+            self.update_state(
+                state="GENERATING",
+                meta={"step": "extracting_text", "progress": 12, "modules_count": 0},
+            )
+            time.sleep(_EXTRACTION_POLL_SECONDS)
+            existing_resources = _load_resources()
+        _still_pending = _pending_extraction(existing_resources)
+        if _still_pending:
+            logger.warning(
+                "Generating syllabus without resources whose extraction is unfinished",
+                course_id=course_id,
+                pending=[r.filename for r in _still_pending],
+            )
 
         if existing_resources:
             logger.info(
@@ -244,12 +291,15 @@ def generate_course_syllabus(
                 course_id=course_id,
                 resource_count=len(existing_resources),
             )
-            for res in existing_resources:
-                if res.raw_text:
-                    pdf_full_texts.append(
-                        (res.filename.replace("_", " "), res.raw_text, res.toc_json or [])
-                    )
-            _resources_for_summarization = list(existing_resources)
+            # Only resources with text take part, and the summarization below
+            # pairs each one with its own entry: a text-less resource (scanned
+            # PDF, failed extraction) used to shift every later pair, so
+            # summaries were read from and saved to the wrong rows (#2780).
+            _resources_for_summarization = [res for res in existing_resources if res.raw_text]
+            for res in _resources_for_summarization:
+                pdf_full_texts.append(
+                    (res.filename.replace("_", " "), res.raw_text, res.toc_json or [])
+                )
 
         elif course_dir.exists():
             import fitz  # PyMuPDF
@@ -366,7 +416,7 @@ def generate_course_syllabus(
                 try:
                     with Session(_lookup_engine) as _lookup_session:
                         for idx, (resource, pdf_entry) in enumerate(
-                            zip(_resources_for_summarization, pdf_full_texts, strict=False)
+                            zip(_resources_for_summarization, pdf_full_texts, strict=True)
                         ):
                             if resource.summary_text:
                                 if (
@@ -412,6 +462,28 @@ def generate_course_syllabus(
                     _lookup_engine.dispose()
 
                 if _needs_summarization:
+
+                    def _summarize_one(pdf_entry: tuple[str, str, list]) -> str:
+                        [one] = summarize_pdfs_sync(
+                            [pdf_entry],
+                            model=summarizer_model,
+                            summary_max_output_tokens=summary_max_tokens,
+                        )
+                        return one
+
+                    # Resources are independent: summarize them in parallel
+                    # (each call runs its own event loop in its thread) instead
+                    # of one after another (#2780).
+                    from concurrent.futures import ThreadPoolExecutor
+
+                    with ThreadPoolExecutor(
+                        max_workers=min(_SUMMARY_CONCURRENCY, len(_needs_summarization))
+                    ) as _pool:
+                        _futures = [
+                            (orig_idx, _pool.submit(_summarize_one, pdf_entry))
+                            for orig_idx, pdf_entry in _needs_summarization
+                        ]
+
                     _persist_engine = create_engine(
                         _settings.database_url_sync,
                         pool_pre_ping=True,
@@ -419,29 +491,21 @@ def generate_course_syllabus(
                         max_overflow=0,
                     )
                     try:
-                        for orig_idx, pdf_entry in _needs_summarization:
-                            res = (
-                                _resources_for_summarization[orig_idx]
-                                if orig_idx < len(_resources_for_summarization)
-                                else None
-                            )
+                        for orig_idx, _future in _futures:
+                            res = _resources_for_summarization[orig_idx]
                             summary: str | None = None
                             summary_status = "partial"
                             try:
-                                [summary] = summarize_pdfs_sync(
-                                    [pdf_entry],
-                                    model=summarizer_model,
-                                    summary_max_output_tokens=summary_max_tokens,
-                                )
+                                summary = _future.result()
                                 summary_status = "complete"
                             except Exception as sum_exc:
                                 logger.warning(
                                     "Summarization failed for resource",
-                                    filename=res.filename if res else "unknown",
+                                    filename=res.filename,
                                     error=str(sum_exc),
                                 )
                             finally:
-                                if res is not None and summary:
+                                if summary:
                                     try:
                                         with Session(_persist_engine) as _ps:
                                             res.summary_text = summary
