@@ -693,3 +693,30 @@ class TestSyllabusSourceInput:
         steps = [c.kwargs.get("meta", {}).get("step") for c in update_state.call_args_list]
         assert "extracting_text" in steps
         assert "text of the late upload" in _syllabus_context(session)
+
+    def test_failed_summary_falls_back_to_the_start_of_the_text(self, sample_module_dicts):
+        book_a = _resource("book_a", "TABLE OF CONTENTS A " + "a" * 300, content_hash="ha")
+        book_b = _resource("book_b", "b" * 300, content_hash="hb")
+        session = self._session([[book_a, book_b]])
+
+        def fake_summarize(entries, **kwargs):
+            if entries[0][0] == "book a":
+                raise RuntimeError("provider down")
+            return [f"SUMMARY FROM {entries[0][0]}"]
+
+        budget = 100
+        result, _ = self._run(
+            session,
+            sample_module_dicts,
+            lambda key, default=None: budget if key == "syllabus-context-budget-chars" else default,
+            extra_patches=(
+                patch("app.ai.pdf_summarizer.summarize_pdfs_sync", side_effect=fake_summarize),
+            ),
+        )
+
+        assert result["status"] == "complete"
+        context = _syllabus_context(session)
+        # book a is present with the start of its own text (its share: 100 // 2)
+        assert "### book a\nTABLE OF CONTENTS A " + "a" * 30 in context
+        assert "### book b\nSUMMARY FROM book b" in context
+        assert book_a.summary_text is None  # a fallback excerpt is not saved as a summary

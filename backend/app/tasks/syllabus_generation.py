@@ -524,7 +524,23 @@ def generate_course_syllabus(
                     finally:
                         _persist_engine.dispose()
 
-                pdf_summaries = [_cached_summaries.get(i, "") for i in range(len(pdf_full_texts))]
+                # A source whose summary failed used to go in as an empty section,
+                # i.e. it was silently absent from the syllabus. Give it the start
+                # of its own text (table of contents first) within its share of
+                # the budget instead (#2780).
+                _fallback_chars = max(1, context_budget // len(pdf_full_texts))
+                pdf_summaries = []
+                for i, (name, txt, _toc) in enumerate(pdf_full_texts):
+                    summary = _cached_summaries.get(i)
+                    if not summary:
+                        logger.warning(
+                            "No summary for resource — using the start of its text",
+                            course_id=course_id,
+                            resource=name,
+                            chars=min(len(txt), _fallback_chars),
+                        )
+                        summary = txt[:_fallback_chars]
+                    pdf_summaries.append(summary)
                 pdf_sections = [
                     f"### {name}\n{summary}"
                     for (name, _text, _toc), summary in zip(
