@@ -17,6 +17,7 @@ from structlog import get_logger
 
 from app.api.deps import get_db as get_db_session
 from app.api.deps_local_auth import AuthenticatedUser, require_role
+from app.api.v1.content import get_lesson_service
 from app.domain.models.course import Course, UserCourseEnrollment
 from app.domain.models.course_resource import (
     EXTRACTION_STATUS_DONE,
@@ -31,6 +32,7 @@ from app.domain.models.quiz import PlacementTestAttempt
 from app.domain.models.source_image import SourceImage, SourceImageChunk
 from app.domain.models.taxonomy import TaxonomyCategory
 from app.domain.models.user import UserRole
+from app.domain.services.lesson_service import LessonGenerationService
 from app.tasks.content_generation import generate_lesson_task, pregenerate_on_publish_task
 from app.tasks.image_indexation import reindex_course_images
 from app.tasks.preassessment_generation import generate_course_preassessment
@@ -1193,12 +1195,16 @@ async def preview_lesson(
     request: PreviewLessonRequest,
     current_user: AuthenticatedUser = Depends(require_role(UserRole.admin, UserRole.sub_admin)),
     db=Depends(get_db_session),
+    service: LessonGenerationService = Depends(get_lesson_service),
 ) -> dict:
-    """Generate a lesson preview for admin review before publishing."""
-    from app.domain.services.citation_formatter import rewrite_response_citations
-    from app.domain.services.lesson_service import LessonGenerationService
+    """Generate a lesson preview for admin review before publishing.
 
-    service = LessonGenerationService()
+    The service comes from the same dependency as the learner lesson endpoints;
+    building it here without its Claude service and retriever made every
+    preview fail with a TypeError (#2794).
+    """
+    from app.domain.services.citation_formatter import rewrite_response_citations
+
     lesson = await service.get_or_generate_lesson(
         module_id=module_id,
         unit_id=unit_id,
