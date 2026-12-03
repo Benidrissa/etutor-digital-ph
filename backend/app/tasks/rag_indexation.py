@@ -9,7 +9,7 @@ from celery import Task
 from celery.exceptions import SoftTimeLimitExceeded, TimeLimitExceeded, WorkerLostError
 from celery.signals import task_failure
 
-from app.tasks.celery_app import celery_app
+from app.tasks.celery_app import BATCH_PRIORITY, celery_app
 
 logger = structlog.get_logger(__name__)
 
@@ -294,6 +294,7 @@ class RAGTask(Task):
     # watchdog. The global config sets task_ignore_result=False + track_started
     # for exactly this reason; do not re-add the override here.
     acks_late=False,  # Acknowledge immediately to prevent duplicate dispatch
+    priority=BATCH_PRIORITY,
 )
 def index_course_resources(
     self, course_id: str, rag_collection_id: str, only_files: list[str] | None = None

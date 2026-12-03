@@ -33,7 +33,7 @@ import uuid
 import structlog
 from celery import Task
 
-from app.tasks.celery_app import celery_app
+from app.tasks.celery_app import BATCH_PRIORITY, celery_app
 
 logger = structlog.get_logger(__name__)
 
@@ -374,6 +374,7 @@ def assess_and_regenerate_unit_task(
     soft_time_limit=QUALITY_SOFT_LIMIT,
     time_limit=QUALITY_HARD_LIMIT,
     rate_limit="2/m",
+    priority=BATCH_PRIORITY,
 )
 def extract_course_glossary_task(self, course_id: str, language: str = "fr") -> dict:
     """Build (or refresh) the canonical glossary for a course."""
@@ -434,6 +435,7 @@ def extract_course_glossary_task(self, course_id: str, language: str = "fr") -> 
     soft_time_limit=QUALITY_HARD_LIMIT * 2,  # course sweeps can take a while
     time_limit=QUALITY_HARD_LIMIT * 2 + 60,
     rate_limit="1/m",
+    priority=BATCH_PRIORITY,
 )
 def assess_course_task(
     self,

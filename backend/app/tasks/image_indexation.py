@@ -11,7 +11,7 @@ from celery.exceptions import SoftTimeLimitExceeded
 from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-from app.tasks.celery_app import celery_app
+from app.tasks.celery_app import BATCH_PRIORITY, celery_app
 from app.tasks.rag_indexation import connect_kill_finalizer, indexation_deadline
 
 logger = structlog.get_logger(__name__)
@@ -75,6 +75,7 @@ async def _snapshot_figures(source: str) -> dict:
     soft_time_limit=3300,
     ignore_result=True,
     acks_late=False,  # Acknowledge immediately to prevent duplicate dispatch
+    priority=BATCH_PRIORITY,
 )
 def reindex_course_images(
     self, course_id: str, rag_collection_id: str, clear_old: bool = True
@@ -405,6 +406,7 @@ class PurgeOrphanFiguresTask(Task):
     soft_time_limit=1500,
     ignore_result=True,
     acks_late=False,
+    priority=BATCH_PRIORITY,
 )
 def purge_orphan_full_page_figures(
     self,
@@ -601,6 +603,7 @@ class PurgeBodyTextFiguresTask(Task):
     soft_time_limit=1500,
     ignore_result=True,
     acks_late=False,
+    priority=BATCH_PRIORITY,
 )
 def purge_body_text_figures(
     self,
@@ -726,6 +729,7 @@ class PurgeUnreadableFiguresTask(Task):
     soft_time_limit=1500,
     ignore_result=True,
     acks_late=False,
+    priority=BATCH_PRIORITY,
 )
 def purge_unreadable_figures(
     self,
