@@ -181,9 +181,11 @@ def dispatch_follow_up(
     """Start an indexation run for ``files`` only, if this run still owns the course.
 
     The course's ``indexation_task_id`` is moved to the new run before it is
-    queued, and only when it still points at ``previous_task_id`` — if the admin
-    cancelled or restarted indexation meanwhile, nothing is dispatched.
-    ``creation_step`` stays ``indexing``. Returns the new task id, or None.
+    queued, and only when it still points at ``previous_task_id`` — cancelling
+    or restarting indexation moves or clears it, so nothing is dispatched then.
+    ``creation_step`` is left as is: in the AI wizard it is often ``generating``
+    by now (the admin starts the syllabus while indexation runs). Returns the
+    new task id, or None.
     """
     try:
         from sqlalchemy import create_engine, text
@@ -199,7 +201,6 @@ def dispatch_follow_up(
                     text(
                         "UPDATE courses SET indexation_task_id = :new"
                         " WHERE id = :cid AND indexation_task_id = :old"
-                        " AND creation_step = 'indexing'"
                     ),
                     {"new": new_task_id, "cid": course_id, "old": previous_task_id},
                 ).rowcount
@@ -243,7 +244,7 @@ class RAGTask(Task):
         logger.info("RAG indexation completed", task_id=task_id, course_id=course_id)
         rag_collection_id = args[1] if len(args) > 1 else kwargs.get("rag_collection_id")
         late_files = files_added_during_run(course_id, retval)
-        # Keep the course 'indexing' and hand it to a run for those files (#2787).
+        # Hand the course to a run for those files instead of finalizing (#2787).
         if (
             late_files
             and rag_collection_id

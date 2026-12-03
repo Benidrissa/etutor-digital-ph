@@ -1805,12 +1805,10 @@ async def get_rag_index_status(
         "unindexed_sources": await _unindexed_source_names(course, db),
     }
 
-    effective_task_id = task_id or course.indexation_task_id
-    if course.creation_step == "indexing" and course.indexation_task_id:
-        # A finished run may have handed the course to a follow-up run for files
-        # that arrived meanwhile (#2787): report the live run, not the one the
-        # wizard started with, so it doesn't stop polling too early.
-        effective_task_id = course.indexation_task_id
+    # Prefer the course's live run over the id the wizard started with: a
+    # finished run may have handed the course to a follow-up run for files that
+    # arrived meanwhile (#2787), and the wizard must not stop polling too early.
+    effective_task_id = course.indexation_task_id or task_id
     if effective_task_id:
         task_result = AsyncResult(effective_task_id)
         state, meta = _safe_task_meta(task_result)

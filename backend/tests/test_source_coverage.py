@@ -88,6 +88,8 @@ class TestDispatchFollowUp:
         assert new_id is not None
         params = session.execute.call_args.args[1]
         assert params == {"new": new_id, "cid": "c1", "old": "old"}
+        # Only the pointer decides: creation_step is often 'generating' by now.
+        assert "creation_step" not in str(session.execute.call_args.args[0])
         apply.assert_called_once_with(
             args=["c1", "rag-1"], kwargs={"only_files": ["late.pdf"]}, task_id=new_id
         )
