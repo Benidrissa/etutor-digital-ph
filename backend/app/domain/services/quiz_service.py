@@ -12,6 +12,7 @@ from sqlalchemy.orm import selectinload
 from app.ai.claude_service import ClaudeService
 from app.ai.prompts.audience import detect_audience
 from app.ai.prompts.quiz import get_quiz_system_prompt
+from app.ai.rag.citations import chunk_source_ref
 from app.ai.rag.retriever import SemanticRetriever
 from app.api.v1.schemas.quiz import QuizContent, QuizResponse
 from app.api.v1.schemas.story_course import ValidationIssue
@@ -497,7 +498,8 @@ class QuizService:
             # Build context from retrieved chunks
             context_text = "\n\n".join(
                 [
-                    f"Source: {result.chunk.source}\n{result.chunk.content}"
+                    # Document name, not the collection UUID (#2782).
+                    f"Source: {chunk_source_ref(result)}\n{result.chunk.content}"
                     for result in search_results
                 ]
             )
