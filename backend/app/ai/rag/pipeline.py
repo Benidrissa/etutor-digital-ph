@@ -7,7 +7,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import structlog
-from sqlalchemy import delete, select
+from sqlalchemy import delete, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.rag.chunker import (
@@ -35,6 +35,48 @@ from app.infrastructure.persistence.database import async_session_factory
 from app.infrastructure.storage.s3 import S3StorageService
 
 logger = structlog.get_logger()
+
+# Keys per lookup query in storage_keys_in_use — keeps the IN lists well under
+# asyncpg's bind-parameter limit when a whole course is cleared.
+_KEY_LOOKUP_BATCH = 500
+
+
+async def storage_keys_in_use(
+    session: AsyncSession,
+    keys: set[str],
+    deleting_ids: set[Any],
+) -> set[str]:
+    """Return the subset of ``keys`` still referenced by a row outside ``deleting_ids``.
+
+    Cross-course dedup (#2542/#2580) clones ``source_images`` rows with the
+    donor's ``storage_key``/``storage_key_fr``, so one MinIO object can back
+    rows in many courses. Deleting rows must only delete an object when no
+    surviving row points at it — otherwise the other courses' figures break
+    (#2779). Rows in ``deleting_ids`` are excluded in Python rather than with a
+    ``NOT IN`` list, so the query size depends only on the number of keys.
+    """
+    if not keys:
+        return set()
+    in_use: set[str] = set()
+    key_list = sorted(keys)
+    for start in range(0, len(key_list), _KEY_LOOKUP_BATCH):
+        batch = key_list[start : start + _KEY_LOOKUP_BATCH]
+        result = await session.execute(
+            select(SourceImage.id, SourceImage.storage_key, SourceImage.storage_key_fr).where(
+                or_(
+                    SourceImage.storage_key.in_(batch),
+                    SourceImage.storage_key_fr.in_(batch),
+                )
+            )
+        )
+        for row_id, key, key_fr in result.all():
+            if row_id in deleting_ids:
+                continue
+            if key in keys:
+                in_use.add(key)
+            if key_fr in keys:
+                in_use.add(key_fr)
+    return in_use
 
 
 class RAGPipeline:
@@ -1003,7 +1045,11 @@ class RAGPipeline:
             return await self._delete_source_images(source, session)
 
     async def _delete_source_images(self, source: str, session: AsyncSession) -> int:
-        """Delete source images from DB and MinIO."""
+        """Delete source images from DB, and from MinIO when no other row uses the object.
+
+        Rows cloned across courses share the donor's object (#2580), so an
+        object still referenced by another course's row is kept (#2779).
+        """
         result = await session.execute(select(SourceImage).where(SourceImage.source == source))
         images = result.scalars().all()
 
@@ -1013,17 +1059,25 @@ class RAGPipeline:
 
         storage = S3StorageService()
 
-        for image in images:
-            if image.storage_key:
-                try:
-                    await storage.delete_object(image.storage_key)
-                except Exception as exc:
-                    logger.warning(
-                        "Failed to delete MinIO object",
-                        key=image.storage_key,
-                        source=source,
-                        error=str(exc),
-                    )
+        keys = {image.storage_key for image in images if image.storage_key}
+        shared = await storage_keys_in_use(session, keys, {image.id for image in images})
+        if shared:
+            logger.info(
+                "Keeping MinIO objects still used by other courses",
+                source=source,
+                kept=len(shared),
+            )
+
+        for key in sorted(keys - shared):
+            try:
+                await storage.delete_object(key)
+            except Exception as exc:
+                logger.warning(
+                    "Failed to delete MinIO object",
+                    key=key,
+                    source=source,
+                    error=str(exc),
+                )
 
         await session.execute(delete(SourceImage).where(SourceImage.source == source))
         await session.commit()

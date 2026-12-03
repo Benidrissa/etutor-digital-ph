@@ -534,13 +534,26 @@ async def _delete_image_rows(session, rows: list, storage) -> tuple[int, int]:
     A MinIO failure is logged and counted but never blocks the DB delete — the
     junction rows cascade and any baked-in ``{{source_image:UUID}}`` lesson
     marker becomes a no-op orphan (dropped client-side, #2428).
+
+    An object still referenced by a row that is not being deleted (a clone in
+    another course, #2580) is kept, so purging one course's rows can't break
+    another course's figures (#2779).
     """
+    from app.ai.rag.pipeline import storage_keys_in_use
+
+    keys = {key for img in rows for key in (img.storage_key, img.storage_key_fr) if key}
+    shared = await storage_keys_in_use(session, keys, {img.id for img in rows})
+    if shared:
+        logger.info("Keeping figure objects still used by other rows", kept=len(shared))
+
     deleted = 0
     storage_failed = 0
+    removed: set[str] = set()
     for img in rows:
         for key in (img.storage_key, img.storage_key_fr):
-            if not key:
+            if not key or key in shared or key in removed:
                 continue
+            removed.add(key)
             try:
                 await storage.delete_object(key)
             except Exception as exc:  # noqa: BLE001
