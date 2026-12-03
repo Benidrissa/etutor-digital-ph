@@ -30,6 +30,8 @@ logger = structlog.get_logger(__name__)
 
 _SUMMARIZER_MODEL = "gpt-5.4-nano"
 _CHARS_PER_WORD = 5
+# Concurrent chunk summaries when one PDF exceeds the summarizer's context (#2780).
+_CHUNK_CONCURRENCY = 3
 
 _MAX_PDF_CHARS = 2_500_000
 
@@ -469,17 +471,20 @@ async def summarize_single_pdf(
     chunk_max_tokens = min(caps["max_output_tokens"], 16_000)
     combine_chunk_size = max_input_chars
 
-    chunk_summaries: list[str] = []
-    for i, chunk in enumerate(chunks):
-        summary = await _summarize_chunk(
-            client,
-            book_name,
-            chunk,
-            chunk_num=i + 1,
-            total_chunks=total_chunks,
-            model=model,
-            max_tokens=chunk_max_tokens,
-        )
+    # Chunks are independent: summarize them concurrently, bounded, in order (#2780).
+    semaphore = asyncio.Semaphore(_CHUNK_CONCURRENCY)
+
+    async def _summarize_one(i: int, chunk: str) -> str:
+        async with semaphore:
+            summary = await _summarize_chunk(
+                client,
+                book_name,
+                chunk,
+                chunk_num=i + 1,
+                total_chunks=total_chunks,
+                model=model,
+                max_tokens=chunk_max_tokens,
+            )
         logger.info(
             "Chunk summarized",
             book=book_name,
@@ -487,7 +492,11 @@ async def summarize_single_pdf(
             total=total_chunks,
             summary_chars=len(summary),
         )
-        chunk_summaries.append(summary)
+        return summary
+
+    chunk_summaries = list(
+        await asyncio.gather(*(_summarize_one(i, chunk) for i, chunk in enumerate(chunks)))
+    )
 
     combined = await _combine_summaries(
         client,
