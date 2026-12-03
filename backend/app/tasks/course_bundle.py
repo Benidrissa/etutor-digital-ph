@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 import structlog
 from celery import Task
 
-from app.tasks.celery_app import celery_app
+from app.tasks.celery_app import BATCH_PRIORITY, celery_app
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -91,6 +91,7 @@ async def _mark_bundle_failed(bundle_id: str, error_msg: str, settings) -> None:
     soft_time_limit=BUNDLE_SOFT_LIMIT,
     time_limit=BUNDLE_HARD_LIMIT,
     rate_limit="3/m",
+    priority=BATCH_PRIORITY,
 )
 def generate_course_bundle_task(self, bundle_id: str) -> dict:
     """Generate a flat ZIP of self-contained HTML for every course unit.

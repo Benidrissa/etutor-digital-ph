@@ -41,7 +41,7 @@ from app.ai.translation import (
 from app.domain.models.source_image import SourceImage
 from app.infrastructure.config.settings import settings
 from app.infrastructure.storage.s3 import S3StorageService
-from app.tasks.celery_app import celery_app
+from app.tasks.celery_app import BATCH_PRIORITY, celery_app
 
 logger = structlog.get_logger(__name__)
 
@@ -78,6 +78,7 @@ class ImageTranslationTask(Task):
     soft_time_limit=3300,
     ignore_result=True,
     acks_late=False,
+    priority=BATCH_PRIORITY,
 )
 def backfill_image_translations(
     self,
@@ -284,6 +285,7 @@ class FigureClassificationTask(Task):
     soft_time_limit=3300,
     ignore_result=True,
     acks_late=False,
+    priority=BATCH_PRIORITY,
 )
 def backfill_figure_kinds(
     self,
@@ -461,6 +463,7 @@ async def _run_kind_backfill_with_factory(
     soft_time_limit=3300,
     ignore_result=True,
     acks_late=False,
+    priority=BATCH_PRIORITY,
 )
 def backfill_figure_captions(
     self,
@@ -654,6 +657,7 @@ class FlowchartSvgTask(Task):
     soft_time_limit=3300,
     ignore_result=True,
     acks_late=False,
+    priority=BATCH_PRIORITY,
 )
 def backfill_clean_flowchart_svgs(
     self,
@@ -859,6 +863,7 @@ class ComplexDiagramOverlayTask(Task):
     soft_time_limit=3300,
     ignore_result=True,
     acks_late=False,
+    priority=BATCH_PRIORITY,
 )
 def backfill_complex_diagram_overlays(
     self,

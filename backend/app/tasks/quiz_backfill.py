@@ -51,7 +51,7 @@ import structlog
 from celery.exceptions import SoftTimeLimitExceeded
 
 from app.ai.usage_context import set_ai_context
-from app.tasks.celery_app import celery_app
+from app.tasks.celery_app import BATCH_PRIORITY, celery_app
 
 logger = structlog.get_logger(__name__)
 
@@ -323,6 +323,7 @@ def _release_lock(course_id: str, task_id: str | None) -> None:
     soft_time_limit=BACKFILL_SOFT_LIMIT_S,
     time_limit=BACKFILL_HARD_LIMIT_S,
     acks_late=False,
+    priority=BATCH_PRIORITY,
 )
 def backfill_course_quiz_misconceptions(
     self,

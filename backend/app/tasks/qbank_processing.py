@@ -9,7 +9,7 @@ from pathlib import Path
 import structlog
 from celery import Task
 
-from app.tasks.celery_app import celery_app
+from app.tasks.celery_app import BATCH_PRIORITY, celery_app
 
 logger = structlog.get_logger(__name__)
 
@@ -33,6 +33,7 @@ class QBankTask(Task):
     soft_time_limit=600,
     time_limit=660,
     rate_limit="2/m",
+    priority=BATCH_PRIORITY,
 )
 def process_qbank_pdf(
     self,

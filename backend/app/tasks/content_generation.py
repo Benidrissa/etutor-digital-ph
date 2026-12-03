@@ -10,7 +10,7 @@ from celery import Task
 from celery.exceptions import Ignore, SoftTimeLimitExceeded
 
 from app.ai.usage_context import set_ai_context
-from app.tasks.celery_app import celery_app
+from app.tasks.celery_app import BATCH_PRIORITY, LEARNER_RATE_LIMIT, celery_app
 
 logger = structlog.get_logger(__name__)
 
@@ -299,7 +299,7 @@ def generate_flashcards(self, module_id: str, language: str = "fr", count: int =
     base=CallbackTask,
     soft_time_limit=POLL_SOFT_LIMIT,
     time_limit=POLL_HARD_LIMIT,
-    rate_limit="5/m",
+    rate_limit=LEARNER_RATE_LIMIT,
 )
 def generate_lesson_task(
     self,
@@ -409,7 +409,7 @@ def generate_lesson_task(
     base=CallbackTask,
     soft_time_limit=POLL_SOFT_LIMIT,
     time_limit=POLL_HARD_LIMIT,
-    rate_limit="5/m",
+    rate_limit=LEARNER_RATE_LIMIT,
 )
 def generate_case_study_task(
     self,
@@ -794,6 +794,7 @@ return 0
     soft_time_limit=MODULE_STORY_SOFT_LIMIT,
     time_limit=MODULE_STORY_HARD_LIMIT,
     rate_limit="5/m",
+    priority=BATCH_PRIORITY,
 )
 def generate_module_story_task(
     self,
@@ -1026,7 +1027,7 @@ def generate_module_story_task(
     base=CallbackTask,
     soft_time_limit=POLL_SOFT_LIMIT,
     time_limit=POLL_HARD_LIMIT,
-    rate_limit="5/m",
+    rate_limit=LEARNER_RATE_LIMIT,
 )
 def generate_quiz_task(
     self,
@@ -1371,7 +1372,7 @@ def generate_country_content_task(
     base=CallbackTask,
     soft_time_limit=POLL_SOFT_LIMIT,
     time_limit=POLL_HARD_LIMIT,
-    rate_limit="5/m",
+    rate_limit=LEARNER_RATE_LIMIT,
 )
 def generate_flashcard_task(
     self,
@@ -2093,6 +2094,7 @@ def prefetch_next_lessons_task(
     soft_time_limit=600,
     time_limit=660,
     rate_limit="1/m",
+    priority=BATCH_PRIORITY,
 )
 def backfill_missing_image_data(self) -> dict:
     """Re-generate image data for ready images that have NULL binary data (expired Azure URLs).

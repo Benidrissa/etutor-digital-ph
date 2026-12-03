@@ -9,7 +9,7 @@ import structlog
 from celery import Task
 from sqlalchemy import delete, select, text
 
-from app.tasks.celery_app import celery_app
+from app.tasks.celery_app import BATCH_PRIORITY, celery_app
 
 logger = structlog.get_logger(__name__)
 
@@ -128,6 +128,7 @@ class SyllabusTask(Task):
     soft_time_limit=2700,  # 45 min soft limit
     ignore_result=False,
     acks_late=False,  # Acknowledge immediately to prevent duplicate dispatch
+    priority=BATCH_PRIORITY,
 )
 def generate_course_syllabus(
     self, course_id: str, estimated_hours: int, cached_resource_text: str | None = None
