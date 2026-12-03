@@ -11,6 +11,19 @@ from app.infrastructure.config.settings import settings
 
 logger = structlog.get_logger(__name__)
 
+# Learner-facing generation must not wait on a throttle: a learner opening a
+# lesson that isn't cached waits for this task. Celery applies rate limits per
+# worker with a one-token bucket, so the old 5/m held a fifth concurrent
+# learner ~48 s before generation even started (#2783). Provider 429s are
+# retried by the SDKs.
+LEARNER_RATE_LIMIT = "60/m"
+
+# Long admin/batch jobs (indexation, backfills, syllabus, story, bundles) are
+# sent at the lowest Redis priority so learner requests queued behind them are
+# served first. kombu's Redis transport serves lower numbers first (default
+# steps 0/3/6/9; unset = 0). See #2783.
+BATCH_PRIORITY = 9
+
 # Initialize Celery app
 celery_app = Celery(
     "santepublique_aof",
@@ -56,7 +69,10 @@ celery_app.conf.update(
     result_expires=3600,  # 1 hour
     result_backend_always_retry=True,
     result_backend_max_retries=3,
-    worker_prefetch_multiplier=4,
+    # One message per process: with 4, each worker reserved up to 16 messages
+    # whatever their priority, so a learner task could sit behind batch work
+    # it had already prefetched (#2783).
+    worker_prefetch_multiplier=1,
     task_acks_late=True,
     worker_disable_rate_limits=False,
     task_default_rate_limit="10/m",  # 10 tasks per minute default
