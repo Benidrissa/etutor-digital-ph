@@ -564,3 +564,159 @@ class TestSyllabusGenerationTaskUnit:
 
         mock_summarize.assert_not_called()
         assert result["status"] == "complete"
+
+
+def _course_data():
+    return {
+        "title_fr": "Test",
+        "title_en": "Test",
+        "description_fr": "",
+        "description_en": "",
+        "course_hours": 10,
+        "rag_collection_id": None,
+        "domain_slugs": [],
+        "level_slugs": [],
+        "audience_slugs": [],
+    }
+
+
+def _resource(filename, raw_text, *, summary=None, content_hash=None, status="done"):
+    res = MagicMock()
+    res.id = uuid.uuid4()
+    res.filename = filename
+    res.raw_text = raw_text
+    res.toc_json = []
+    res.summary_text = summary
+    res.summary_status = "complete" if summary else None
+    res.content_hash = content_hash
+    res.extraction_status = status
+    return res
+
+
+def _syllabus_context(mock_session) -> str:
+    """The resource_text the task saved as courses.syllabus_context."""
+    for call in mock_session.execute.call_args_list:
+        params = call.args[1] if len(call.args) > 1 else {}
+        if isinstance(params, dict) and "ctx" in params:
+            return params["ctx"]
+    raise AssertionError("syllabus_context was not saved")
+
+
+class TestSyllabusSourceInput:
+    """#2780 — the syllabus sees every source, each with its own summary."""
+
+    def _run(self, mock_session, sample_module_dicts, cache_get, extra_patches=()):
+        from contextlib import ExitStack
+
+        from app.tasks.syllabus_generation import generate_course_syllabus
+
+        calls = {"n": 0}
+
+        def mock_run(coro):
+            coro.close()
+            calls["n"] += 1
+            return _course_data() if calls["n"] == 1 else sample_module_dicts
+
+        mock_cache = MagicMock()
+        mock_cache.get.side_effect = cache_get
+        update_state = MagicMock()
+        with ExitStack() as stack:
+            stack.enter_context(patch("asyncio.run", side_effect=mock_run))
+            stack.enter_context(patch("pathlib.Path.exists", return_value=False))
+            stack.enter_context(patch("sqlalchemy.create_engine", return_value=MagicMock()))
+            stack.enter_context(patch("sqlalchemy.orm.Session", return_value=mock_session))
+            stack.enter_context(
+                patch(
+                    "app.domain.services.platform_settings_service.SettingsCache.instance",
+                    return_value=mock_cache,
+                )
+            )
+            stack.enter_context(
+                patch.object(generate_course_syllabus, "update_state", update_state)
+            )
+            for p in extra_patches:
+                stack.enter_context(p)
+            result = generate_course_syllabus.run(str(uuid.uuid4()), 10)
+        return result, update_state
+
+    @staticmethod
+    def _session(resource_batches):
+        session = MagicMock()
+        session.__enter__ = MagicMock(return_value=session)
+        session.__exit__ = MagicMock(return_value=False)
+        session.execute.return_value.scalars.return_value.all.side_effect = resource_batches
+        session.execute.return_value.scalar_one_or_none.return_value = None
+        return session
+
+    def test_text_less_resource_does_not_shift_summaries(self, sample_module_dicts):
+        scan = _resource("scan", "")
+        book_b = _resource("book_b", "b" * 200, summary="SUMMARY OF B", content_hash="hb")
+        book_c = _resource("book_c", "c" * 200, content_hash="hc")
+        session = self._session([[scan, book_b, book_c]])
+
+        def fake_summarize(entries, **kwargs):
+            return [f"SUMMARY FROM {entries[0][0]}"]
+
+        budget = 100
+        result, _ = self._run(
+            session,
+            sample_module_dicts,
+            lambda key, default=None: budget if key == "syllabus-context-budget-chars" else default,
+            extra_patches=(
+                patch("app.ai.pdf_summarizer.summarize_pdfs_sync", side_effect=fake_summarize),
+            ),
+        )
+
+        assert result["status"] == "complete"
+        context = _syllabus_context(session)
+        assert "### book b\nSUMMARY OF B" in context
+        assert "### book c\nSUMMARY FROM book c" in context
+        # Summaries land on their own rows.
+        assert book_c.summary_text == "SUMMARY FROM book c"
+        assert book_b.summary_text == "SUMMARY OF B"
+        assert scan.summary_text is None
+
+    def test_waits_for_pending_extraction_before_reading_sources(self, sample_module_dicts):
+        pending = _resource("late_upload", "", status="pending")
+        done = _resource("late_upload", "text of the late upload")
+        session = self._session([[pending], [done]])
+
+        with patch("time.sleep") as sleep:
+            result, update_state = self._run(
+                session,
+                sample_module_dicts,
+                lambda key, default=None: default,
+            )
+
+        assert result["status"] == "complete"
+        sleep.assert_called_once()
+        steps = [c.kwargs.get("meta", {}).get("step") for c in update_state.call_args_list]
+        assert "extracting_text" in steps
+        assert "text of the late upload" in _syllabus_context(session)
+
+    def test_failed_summary_falls_back_to_the_start_of_the_text(self, sample_module_dicts):
+        book_a = _resource("book_a", "TABLE OF CONTENTS A " + "a" * 300, content_hash="ha")
+        book_b = _resource("book_b", "b" * 300, content_hash="hb")
+        session = self._session([[book_a, book_b]])
+
+        def fake_summarize(entries, **kwargs):
+            if entries[0][0] == "book a":
+                raise RuntimeError("provider down")
+            return [f"SUMMARY FROM {entries[0][0]}"]
+
+        budget = 100
+        result, _ = self._run(
+            session,
+            sample_module_dicts,
+            lambda key, default=None: budget if key == "syllabus-context-budget-chars" else default,
+            extra_patches=(
+                patch("app.ai.pdf_summarizer.summarize_pdfs_sync", side_effect=fake_summarize),
+            ),
+        )
+
+        assert result["status"] == "complete"
+        context = _syllabus_context(session)
+        # book a is present with the start of its own text (its share: 100 // 2)
+        assert "### book a\nTABLE OF CONTENTS A " + "a" * 30 in context
+        assert "### book b\nSUMMARY FROM book b" in context
+        assert book_a.summary_text is None  # a fallback excerpt is not saved as a summary

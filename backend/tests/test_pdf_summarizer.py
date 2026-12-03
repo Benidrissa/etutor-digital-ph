@@ -849,3 +849,45 @@ def sample_module_dicts():
             ],
         }
     ]
+
+
+class TestChunkSummariesRunConcurrently:
+    """#2780 — chunks of one oversized PDF are summarized concurrently, in order."""
+
+    @pytest.mark.asyncio
+    async def test_chunks_overlap_and_keep_order(self):
+        import asyncio
+
+        from app.ai import pdf_summarizer
+
+        running = 0
+        peak = 0
+
+        async def fake_chunk(client, book, chunk, chunk_num, total_chunks, **kwargs):
+            nonlocal running, peak
+            running += 1
+            peak = max(peak, running)
+            await asyncio.sleep(0.01)
+            running -= 1
+            return f"S{chunk_num}"
+
+        combined: dict = {}
+
+        async def fake_combine(client, book, summaries, **kwargs):
+            combined["summaries"] = summaries
+            return "done"
+
+        caps = {"context_window_tokens": 2_000, "max_output_tokens": 500, "chars_per_token": 1.0}
+        with (
+            patch.object(pdf_summarizer, "get_model_caps", return_value=caps),
+            patch.object(pdf_summarizer, "_summarize_chunk", side_effect=fake_chunk),
+            patch.object(pdf_summarizer, "_combine_summaries", side_effect=fake_combine),
+        ):
+            result = await pdf_summarizer.summarize_single_pdf(
+                MagicMock(), "Book", "y" * 12_000, model="m", max_output_tokens=500
+            )
+
+        assert result == "done"
+        assert combined["summaries"] == [f"S{i}" for i in range(1, len(combined["summaries"]) + 1)]
+        assert len(combined["summaries"]) > 3
+        assert peak == pdf_summarizer._CHUNK_CONCURRENCY

@@ -113,3 +113,30 @@ async def test_storage_failure_does_not_block_db_delete():
     assert result["storage_failed"] == 1
     session.delete.assert_awaited_once()
     session.commit.assert_awaited()
+
+
+@pytest.mark.asyncio
+async def test_object_still_used_by_another_row_is_kept():
+    """#2779 — a purged row's object that a clone elsewhere still uses survives."""
+    row = _make_row(storage_key="a.webp", storage_key_fr="a_fr.svg")
+    factory, session = _factory_returning([row])
+    refs = MagicMock()
+    refs.all.return_value = [
+        (row.id, "a.webp", "a_fr.svg"),
+        (uuid.uuid4(), "a.webp", None),  # clone in another course
+    ]
+    rows_result = session.execute.return_value
+    session.execute = AsyncMock(side_effect=[rows_result, refs])
+    storage = AsyncMock()
+
+    result = await _run_body_text_purge_with_factory(
+        rag_collection_id="col-1",
+        limit=None,
+        dry_run=False,
+        session_factory=factory,
+        storage=storage,
+    )
+
+    assert result["deleted"] == 1
+    storage.delete_object.assert_awaited_once_with("a_fr.svg")
+    session.delete.assert_awaited_once_with(row)

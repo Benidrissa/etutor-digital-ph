@@ -1157,3 +1157,77 @@ class TestPerImageDonorCloneHealsDeadReference:
         assert stored.storage_key_fr is None  # donor FR variant also dead → dropped
         assert stored.embedding == donor.embedding  # reused → no OpenAI call
         self.embedding_service.generate_embedding.assert_not_called()
+
+
+class TestClearSourceImagesKeepsSharedObjects:
+    """#2779 — clones share the donor's MinIO object; clearing one course's rows
+    must not delete an object another course's row still references."""
+
+    @staticmethod
+    def _img(key: str, key_fr: str | None = None):
+        import uuid
+
+        from app.domain.models.source_image import SourceImage
+
+        img = MagicMock(spec=SourceImage)
+        img.id = uuid.uuid4()
+        img.storage_key = key
+        img.storage_key_fr = key_fr
+        return img
+
+    @pytest.mark.asyncio
+    async def test_object_used_by_another_course_is_kept(self):
+        import uuid
+
+        own = self._img("source-images/a/book/1_Fig_1.webp")
+        cloned = self._img("source-images/donor/book/2_Fig_2.webp")
+
+        rows_result = MagicMock()
+        rows_result.scalars.return_value.all.return_value = [own, cloned]
+        refs_result = MagicMock()
+        refs_result.all.return_value = [
+            (own.id, own.storage_key, None),
+            (cloned.id, cloned.storage_key, None),
+            # The donor course's own row still points at the cloned object.
+            (uuid.uuid4(), cloned.storage_key, None),
+        ]
+        session = AsyncMock()
+        session.execute = AsyncMock(side_effect=[rows_result, refs_result, MagicMock()])
+
+        with patch(
+            "app.ai.rag.pipeline.S3StorageService.delete_object",
+            new_callable=AsyncMock,
+        ) as mock_delete:
+            count = await RAGPipeline(AsyncMock()).clear_source_images("a", session=session)
+
+        assert count == 2
+        mock_delete.assert_awaited_once_with(own.storage_key)
+        session.commit.assert_awaited()
+
+    @pytest.mark.asyncio
+    async def test_storage_keys_in_use_matches_fr_variant_and_ignores_deleted_rows(self):
+        import uuid
+
+        from app.ai.rag.pipeline import storage_keys_in_use
+
+        deleting = uuid.uuid4()
+        other = uuid.uuid4()
+        result = MagicMock()
+        result.all.return_value = [
+            (deleting, "a.webp", "a.fr.svg"),
+            (other, "z.webp", "a.fr.svg"),
+        ]
+        session = AsyncMock()
+        session.execute = AsyncMock(return_value=result)
+
+        in_use = await storage_keys_in_use(session, {"a.webp", "a.fr.svg"}, {deleting})
+
+        assert in_use == {"a.fr.svg"}
+
+    @pytest.mark.asyncio
+    async def test_storage_keys_in_use_skips_query_without_keys(self):
+        from app.ai.rag.pipeline import storage_keys_in_use
+
+        session = AsyncMock()
+        assert await storage_keys_in_use(session, set(), set()) == set()
+        session.execute.assert_not_called()
