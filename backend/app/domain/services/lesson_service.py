@@ -98,6 +98,7 @@ async def retrieve_with_fallback(
         min_similarity=RAG_FALLBACK_MIN_SIMILARITY,
         filters=retriever._build_module_filters(level, books_sources),
         session=session,
+        balance_sources=True,
     )
     if chunks:
         logger.info(
@@ -1890,15 +1891,24 @@ class CaseStudyGenerationService:
     async def _build_case_study_query(
         self, module: Module, unit_id: str, language: str, session: AsyncSession
     ) -> str:
-        """Build search query for case study RAG retrieval."""
+        """Build search query for case study RAG retrieval.
+
+        A case study applies the module's methods to a concrete setting, and
+        its own title names mostly the setting ("Vaccination coverage in Côte
+        d'Ivoire"). The module title names the method ("Statistical
+        inference"), so it is part of the query too (#2819).
+        """
         unit = await self._resolve_unit(module, unit_id, session)
 
         if unit:
             unit_title = unit.title_fr if language == "fr" else unit.title_en
             unit_description = unit.description_fr if language == "fr" else unit.description_en
+            module_title = module.title_fr if language == "fr" else module.title_en
             query_parts = [unit_title]
             if unit_description:
                 query_parts.append(unit_description[:200])
+            if module_title:
+                query_parts.append(module_title)
         else:
             title = module.title_fr if language == "fr" else module.title_en
             description = module.description_fr if language == "fr" else module.description_en
