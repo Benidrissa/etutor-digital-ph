@@ -6,8 +6,8 @@ on:
     - cron: "15 * * * *"
   workflow_dispatch:
     inputs:
-      prod_url:
-        description: "Override PROD_URL for ad-hoc invocation"
+      tenants:
+        description: 'Ad-hoc override, same format as PROD_SMOKE_TENANTS. Inputs are NOT secret and are visible in this public repo: use only fake or test hosts (e.g. the red test), never real tenant URLs. Leave empty to use the secret.'
         required: false
         default: ""
 
@@ -23,7 +23,7 @@ permissions:
 
 jobs:
   smoke:
-    name: Smoke — app.sira-donnia.org
+    name: Smoke — production tenants
     # Pinned: ubuntu-latest moved to 26.04, where Playwright cannot install
     # chromium ("Playwright does not support chromium on ubuntu26.04-x64").
     runs-on: ubuntu-24.04
@@ -47,22 +47,33 @@ jobs:
       - name: Install Playwright browsers
         run: npx playwright install --with-deps chromium
 
-      - name: Run smoke against prod
+      - name: Mask tenant URLs in logs
+        # The repo is public, so tenant domains must never show up in logs.
+        # The list is read from an env var (never interpolated into the script
+        # text) and every base URL and hostname is masked before any test runs.
         env:
-          PROD_URL: ${{ inputs.prod_url || 'https://app.sira-donnia.org' }}
-          PROD_API: https://api.sira-donnia.org
-          NO_WEB_SERVER: "1"
-        run: npx playwright test --project=smoke --reporter=line,html
+          TENANTS: ${{ inputs.tenants || secrets.PROD_SMOKE_TENANTS }}
+        run: |
+          printf '%s\n' "$TENANTS" | tr ',' '\n' | while IFS= read -r line; do
+            url="${line#*=}"
+            url="$(printf '%s' "$url" | tr -d '[:space:]')"
+            url="${url%/}"
+            [ -n "$url" ] || continue
+            echo "::add-mask::$url"
+            host="${url#*://}"
+            host="${host%%/*}"
+            if [ -n "$host" ]; then echo "::add-mask::$host"; fi
+          done
 
-      - name: Upload Playwright trace + report on failure
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: prod-smoke-${{ github.run_id }}
-          path: |
-            frontend/playwright-report/
-            frontend/test-results/
-          retention-days: 30
+      - name: Run smoke against production tenants
+        env:
+          PROD_SMOKE_TENANTS: ${{ inputs.tenants || secrets.PROD_SMOKE_TENANTS }}
+          NO_WEB_SERVER: "1"
+        run: npx playwright test --project=smoke --reporter=line
+
+      # No Playwright report/trace artifact upload on purpose: this repo is
+      # public, so an artifact would expose tenant URLs. Triage from the job
+      # log, which names the tenant label and the failing check.
 
       - name: Open / update tracking issue on failure
         # Avoid pinging on every hourly red while the same regression is open.
