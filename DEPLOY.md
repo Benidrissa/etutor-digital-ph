@@ -9,7 +9,7 @@ This document covers **how Sira gets built, where it runs, and what to do when t
 ## TL;DR
 
 - **Staging** auto-deploys on every `push` to `main`. URL: `https://etutor.elearning.portfolio2.kimbetien.com` (FE) + `https://api.elearning.portfolio2.kimbetien.com` (BE). Server: `deploy@167.86.115.58`.
-- **Production** deploys only via manual `workflow_dispatch` with `environment=production`. URL: `https://app.sira-donnia.org` + `https://api.sira-donnia.org`. Server: `deploy@94.250.201.110`.
+- **Production** is a set of per-tenant instances (one domain per tenant) on `deploy@94.250.201.110`, provisioned and updated from the reseller console (Tenants -> Update / Update all tenants). **No workflow in this repo deploys production** (the `deploy-production` job was removed in #2811). `app.sira-donnia.org` / `api.sira-donnia.org` (the old single-tenant app) are retired.
 - **Build pipeline**: GH Actions → `ghcr.io/benidrissa/etutor-digital-ph/{backend,frontend,mms-tts,nllb}` → server pulls changed layers (replaces SCP since 2026-04-05).
 - **Hourly prod smoke** runs from `.github/workflows/prod-smoke.yml` (#2118). On failure it auto-opens / comments a tracking issue.
 - **Persona E2E suite** runs in PR CI (#2117); `e2e` job in `.github/workflows/ci.yml` against staging.
@@ -26,18 +26,19 @@ This document covers **how Sira gets built, where it runs, and what to do when t
 | BE | `api.elearning.portfolio2.kimbetien.com` | Same |
 | Postgres / Redis / MinIO / mms-tts / nllb | Same Docker Compose stack on `167.86.115.58:/home/deploy/etutor/` | Static images, rebuilt only on infra changes |
 
-Trigger: any `push` to `main` runs `.github/workflows/deploy.yml` with default `environment=staging`.
+Trigger: any `push` to `main` runs `.github/workflows/deploy.yml` (staging only). A bare `workflow_dispatch` re-runs the same staging deploy by hand.
 
 ### Production
 
+Production is **not one app**: it is a set of tenants, each with its own domain, backend, frontend and database (inside the shared Postgres), managed from the reseller console (separate repo).
+
 | Component | Where | Deployed via |
 |---|---|---|
-| FE | `app.sira-donnia.org` | GH Actions → ghcr.io image, pulled by `docker compose` on `94.250.201.110` |
-| BE | `api.sira-donnia.org` | Same |
-| Shared infra (postgres/redis/minio for *all* tenants + console) | `/home/deploy/etutor/` on `94.250.201.110` — see memory `prod_etutor_shared_infra` for why this is shared | Manual; never stop the shared trio |
-| App tier (backend/frontend/celery/mms-tts) | Same host, separate compose | Deployed via `workflow_dispatch` with `environment=production` |
+| Tenant FE + BE | One compose project per tenant (`tenant-<slug>`) on `94.250.201.110`. Traefik routes `Host(<domain>) && PathPrefix(/api)` and `Host(api.<domain>)` to the tenant backend, everything else to the tenant frontend | Reseller console: Tenants -> Update (see [How to deploy](#production-tenants-from-the-console)) |
+| Shared infra (postgres/redis/minio for *all* tenants + console) | `/home/deploy/etutor/` on `94.250.201.110` (container names `etutor-postgres`, `etutor-redis`, `etutor-minio`) — see memory `prod_etutor_shared_infra` | Compose file `docker-compose.prod.sira-donnia.yml`, by hand only. Prefer `docker update --restart unless-stopped etutor-postgres etutor-redis` on the live containers; applying the file (`docker compose up -d postgres redis minio`, never a bare `up -d`: it would start the stopped legacy app) recreates changed services, a short outage for every tenant. **Never stop the shared trio**. `postgres` and `redis` now have `restart: unless-stopped` (#2811): without it they stayed down after the 2026-10-18 host restart until 2026-12-03 |
+| Old single-tenant app (backend/frontend/celery-worker/mms-tts/nllb) | Same `~/etutor` project | **Retired and deliberately stopped.** Do not start it; no workflow deploys it any more |
 
-Bare `sira-donnia.org` is a **parked domain** (root → `/lander` → search-network redirect). Never use it as a target. Staging path uses a different domain entirely.
+Bare `sira-donnia.org` is a **parked domain** (root -> `/lander` -> search-network redirect). Never use it as a target. Staging path uses a different domain entirely.
 
 ---
 
@@ -51,18 +52,22 @@ git push origin main      # triggers .github/workflows/deploy.yml on main
 
 CI runs: lint + test + build → push images to ghcr.io → SSH to staging → `docker compose pull && docker compose up -d`. Watch the run: `gh run watch` (per memory `feedback_deploy_speed.md`: don't block on it; check status once and move on).
 
-### Production (manual)
+### Production (tenants, from the console)
 
-```bash
-gh workflow run deploy.yml -f environment=production
-```
+Production is updated from the reseller console, not from this repo: open **Tenants** and use **Update** (one tenant) or **Update all tenants**. Behind the buttons (`update_tenant_endpoint` / `update_all_tenants_endpoint` in the console backend, `app/services/tenant_update.py`), for each tenant in turn:
 
-Per memory `feedback_never_prod_without_green_staging.md`: only invoke production deploy when:
+1. Regenerate the tenant's `docker-compose` file from the console's current template (picks up Traefik routing rules, image tags, ...).
+2. `docker compose pull` the new backend/frontend images (`:latest`).
+3. Heal known `alembic_version` drift inherited from the provisioning baseline, and apply idempotent column patches.
+4. Test `alembic upgrade head` against the tenant DB in a throwaway container of the new image. If it fails, the tenant keeps running on its old image (status `rollback`) and the other tenants are still processed.
+5. On success, recreate the tenant's containers (`docker compose up`) on the new image, then re-read and store the tenant's version.
+
+Rules (memory `feedback_never_prod_without_green_staging.md`): update production only when:
 1. The change has been on staging for at least one validated test cycle,
 2. An authenticated smoke against staging has passed (the persona suite at minimum),
-3. Someone explicitly typed the word "prod" — `deploy` alone always means staging.
+3. The owner explicitly gave the go-ahead ("prod" typed; `deploy` alone always means staging).
 
-Or use `make prod-deploy` (a thin wrapper, see [Makefile prod-* targets](#makefile-prod--targets)).
+`make prod-deploy` no longer dispatches anything: it prints these instructions and exits non-zero. Do not recreate the old production deploy job; it would restart the stopped single-tenant app next to the shared database.
 
 ### What CI does NOT do (yet)
 
@@ -170,10 +175,10 @@ Categories:
 
 ## Makefile prod-* targets
 
-Thin wrappers around `gh workflow run` + SSH. Run from the repo root.
+Thin wrappers around `gh workflow run` + SSH (except `prod-deploy`, which is retired). Run from the repo root.
 
 ```bash
-make prod-deploy           # gh workflow run deploy.yml -f environment=production
+make prod-deploy           # retired (#2811): prints how to update tenants from the console, exits non-zero
 make prod-status           # SSH to prod, docker compose ps + recent logs
 make prod-rollback         # (pending #2119) — restore previous-pinned image digest
 make prod-backup           # (pending #2119) — manual pgdump + scp off-host
@@ -193,11 +198,12 @@ These must be set on the repo for CI + deploy to work. Verify with `gh secret li
 |---|---|---|
 | `GHCR_TOKEN` | `deploy.yml` | Push images to `ghcr.io` |
 | `DEPLOY_KEY_STAGING` | `deploy.yml` | SSH key to `deploy@167.86.115.58` |
-| `DEPLOY_KEY_PRODUCTION` | `deploy.yml` | SSH key to `deploy@94.250.201.110` |
 | `E2E_LEARNER_PASSWORD` | `ci.yml` (#2117) | Persona suite — staging fixture (set 2026-05-01) |
 | `E2E_ORG_OWNER_PASSWORD` | `ci.yml` (#2117) | Same |
 | `E2E_SUB_ADMIN_PASSWORD` | `ci.yml` (#2117) | Same |
 | `E2E_ADMIN_PASSWORD` | `ci.yml` (#2117) | Same |
+
+**No longer used by `deploy.yml` (#2811):** the `deploy-production` job was deleted, so these repo secrets were only read by it and are safe to delete once this change is merged to main (they are listed by name only): `PROD_POSTGRES_PASSWORD`, `PROD_ANTHROPIC_API_KEY`, `PROD_MOONSHOT_API_KEY`, `PROD_OPENAI_API_KEY`, `PROD_GOOGLE_API_KEY`, `PROD_ENCRYPTION_KEY`, `PROD_SENTRY_DSN`, `PROD_NEXT_PUBLIC_SENTRY_DSN`, `PROD_NEXT_PUBLIC_POSTHOG_KEY`, `PROD_NEXT_PUBLIC_POSTHOG_HOST`, `PROD_SMS_RELAY_API_KEY`, `PROD_SMS_RELAY_TRUSTED_SENDERS`, `PROD_MINIO_ACCESS_KEY`, `PROD_MINIO_SECRET_KEY`, `PROD_HEYGEN_API_KEY`, and `PROD_DEPLOY_SSH_KEY` (`generate-lesson-story.yml` is staging-only since #2811). Deleting `PROD_DEPLOY_SSH_KEY` here does not revoke it: also remove its public key from `~/.ssh/authorized_keys` of the `deploy` user on the production host.
 
 Tokens for paid APIs (Anthropic, OpenAI, HeyGen) are managed *on the server's `.env`*, not as GH Actions secrets — CI never touches them.
 
