@@ -88,6 +88,16 @@ const LEVEL_COLORS: Record<string, string> = {
   expert: "bg-red-50 text-red-700 border-red-200",
 };
 
+/** Whether the URL segment `param` already is the course's current `slug`. */
+function isCurrentSlug(param: string, slug: string): boolean {
+  if (param === slug) return true;
+  try {
+    return decodeURIComponent(param) === slug;
+  } catch {
+    return false;
+  }
+}
+
 export default function CourseDetailPage() {
   const t = useTranslations("Courses");
   const tDetail = useTranslations("CourseDetail");
@@ -117,6 +127,12 @@ export default function CourseDetailPage() {
   useEffect(() => {
     apiFetch<CourseDetail>(`/api/v1/courses/${courseSlug}`)
       .then((data) => {
+        // Reached by the course id or a slug it had before a rename: move to its
+        // current URL (#2817).
+        if (data.slug && !isCurrentSlug(courseSlug, data.slug)) {
+          router.replace(`/courses/${data.slug}`);
+          return;
+        }
         setCourse(data);
         setEnrolled(data.enrolled);
         setLoading(false);
@@ -131,7 +147,7 @@ export default function CourseDetailPage() {
         setError(is404 ? "notFound" : "serverError");
         setLoading(false);
       });
-  }, [courseSlug]);
+  }, [courseSlug, router]);
 
   const toggleModule = (moduleId: string) => {
     setExpandedModules((prev) => {

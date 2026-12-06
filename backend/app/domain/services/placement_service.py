@@ -13,11 +13,11 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from structlog import get_logger
 
-from ..models.course import Course
 from ..models.module import Module
 from ..models.preassessment import CoursePreAssessment
 from ..models.progress import UserModuleProgress
 from ..repositories.protocols import UserRepositoryProtocol
+from .course_slug_service import find_course_by_slug
 from .platform_settings_service import SettingsCache
 
 logger = get_logger(__name__)
@@ -124,8 +124,7 @@ class PlacementService:
         resolved_course_id = course_id
         if resolved_course_id is None:
             default_slug = SettingsCache.instance().get("default-course-slug", "sante-publique-aof")
-            course_result = await db.execute(select(Course).where(Course.slug == default_slug))
-            default_course = course_result.scalar_one_or_none()
+            default_course = await find_course_by_slug(db, default_slug)
             if default_course is not None:
                 resolved_course_id = default_course.id
 
@@ -217,8 +216,7 @@ class PlacementService:
         resolved_course_id: UUID | None = course_id
         if resolved_course_id is None:
             default_slug = SettingsCache.instance().get("default-course-slug", "sante-publique-aof")
-            course_result = await db.execute(select(Course).where(Course.slug == default_slug))
-            default_course = course_result.scalar_one_or_none()
+            default_course = await find_course_by_slug(db, default_slug)
             if default_course is None:
                 logger.warning(
                     "Default course not found, skipping module unlock",
