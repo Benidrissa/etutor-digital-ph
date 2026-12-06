@@ -1182,6 +1182,28 @@ class CourseQualityService:
             )
         return digest
 
+    @staticmethod
+    async def _resolve_books_sources(module: Module, session: AsyncSession) -> dict:
+        """The chunk sources to search, as the generators resolve them.
+
+        AI-created courses store their chunks under the course's
+        ``rag_collection_id``, while ``module.books_sources`` holds PDF names
+        that match no chunk, so filtering on it left the auditor without any
+        excerpt (#2798). Legacy courses without a collection keep their
+        ``books_sources``. Queried rather than read through ``module.course``,
+        which isn't loaded here and would lazy-load in async code.
+        """
+        course_id = getattr(module, "course_id", None)
+        if course_id is not None:
+            rag_collection_id = (
+                await session.execute(
+                    select(Course.rag_collection_id).where(Course.id == course_id)
+                )
+            ).scalar_one_or_none()
+            if rag_collection_id:
+                return {rag_collection_id: []}
+        return getattr(module, "books_sources", None) or {}
+
     async def _build_rag_excerpts(
         self,
         gc: GeneratedContent,
@@ -1208,7 +1230,7 @@ class CourseQualityService:
                 query=query,
                 user_level=gc.level,
                 user_language=gc.language,
-                books_sources=getattr(module, "books_sources", None) or {},
+                books_sources=await self._resolve_books_sources(module, session),
                 top_k=8,
                 session=session,
             )
