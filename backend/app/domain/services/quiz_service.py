@@ -486,8 +486,17 @@ class QuizService:
             search_query = self._build_quiz_search_query(
                 module, unit_id, language, unit=unit_obj, all_units=all_units
             )
+            # Also search with the other language's titles so sources are
+            # picked for their content, not their language (#2796).
+            other_query = self._build_quiz_search_query(
+                module,
+                unit_id,
+                "en" if language == "fr" else "fr",
+                unit=unit_obj,
+                all_units=all_units,
+            )
             search_results = await self.semantic_retriever.search_for_module(
-                query=search_query,
+                query=[search_query, other_query],
                 user_level=level,
                 user_language=language,
                 books_sources=self._resolve_books_sources(module) if module else None,

@@ -3,7 +3,7 @@
 import json
 import re
 import uuid
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Sequence
 from datetime import datetime
 
 import structlog
@@ -51,11 +51,16 @@ logger = structlog.get_logger()
 RAG_FALLBACK_MIN_SIMILARITY = 0.15
 
 
+def other_language(language: str) -> str:
+    """The other content language: retrieval searches with both (#2796)."""
+    return "en" if language == "fr" else "fr"
+
+
 async def retrieve_with_fallback(
     retriever: SemanticRetriever,
     module: Module,
     books_sources: dict | None,
-    query: str,
+    query: str | Sequence[str],
     unit_id: str,
     level: int,
     language: str,
@@ -444,8 +449,11 @@ class LessonGenerationService:
             yield StreamingEvent(event="chunk", data="Recherche des documents pertinents...")
 
             query = await self._build_lesson_query(module, unit_id, language, session)
+            other_query = await self._build_lesson_query(
+                module, unit_id, other_language(language), session
+            )
             rag_chunks = await self.semantic_retriever.search_for_module(
-                query=query,
+                query=[query, other_query],
                 user_level=level,
                 user_language=language,
                 books_sources=self._resolve_books_sources(module),
@@ -721,15 +729,20 @@ class LessonGenerationService:
         )
         module_title = module.title_fr if language == "fr" else module.title_en
 
-        # Build search query
+        # Build search query; the prompt shows the lesson-language one, retrieval
+        # also searches with the other language so sources are picked for their
+        # content, not their language (#2796).
         query = await self._build_lesson_query(module, unit_id, language, session)
+        other_query = await self._build_lesson_query(
+            module, unit_id, other_language(language), session
+        )
 
         # Perform RAG retrieval with graceful fallback (#2487)
         rag_chunks = await retrieve_with_fallback(
             self.semantic_retriever,
             module,
             self._resolve_books_sources(module),
-            query,
+            [query, other_query],
             unit_id,
             level,
             language,
@@ -1537,8 +1550,11 @@ class CaseStudyGenerationService:
             yield StreamingEvent(event="chunk", data="Recherche des documents pertinents...")
 
             query = await self._build_case_study_query(module, unit_id, language, session)
+            other_query = await self._build_case_study_query(
+                module, unit_id, other_language(language), session
+            )
             rag_chunks = await self.semantic_retriever.search_for_module(
-                query=query,
+                query=[query, other_query],
                 user_level=level,
                 user_language=language,
                 books_sources=self._resolve_books_sources(module),
@@ -1732,12 +1748,15 @@ class CaseStudyGenerationService:
         """Generate new case study content using RAG + Claude."""
         unit = await self._resolve_unit(module, unit_id, session)
         query = await self._build_case_study_query(module, unit_id, language, session)
+        other_query = await self._build_case_study_query(
+            module, unit_id, other_language(language), session
+        )
 
         rag_chunks = await retrieve_with_fallback(
             self.semantic_retriever,
             module,
             self._resolve_books_sources(module),
-            query,
+            [query, other_query],
             unit_id,
             level,
             language,

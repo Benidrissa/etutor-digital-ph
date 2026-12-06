@@ -696,6 +696,8 @@ class TestGenerateQuizContentPassesBooksSources:
         )
 
         call_kwargs = mock_retriever.search_for_module.call_args
-        actual_query = call_kwargs.kwargs["query"]
-        assert "Internal Audit" in actual_query
-        assert "public health epidemiology" not in actual_query.lower()
+        queries = call_kwargs.kwargs["query"]
+        # Lesson language first, then the other language (#2796).
+        assert "Internal Audit" in queries[0]
+        assert "Audit Interne" in queries[1]
+        assert all("public health epidemiology" not in q.lower() for q in queries)
