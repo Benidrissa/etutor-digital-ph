@@ -1,3 +1,14 @@
+# Production host, compose project ~/etutor. Only postgres, redis and minio are
+# live there: they are SHARED by every tenant and by the reseller console, so
+# never stop them. The app-tier services below (backend, frontend,
+# celery-worker, mms-tts, nllb) are the retired single-tenant app and are
+# deliberately STOPPED. No workflow deploys this file any more (#2811);
+# production tenants are updated from the reseller console.
+# To give the live containers the restart policy without touching them:
+# `docker update --restart unless-stopped etutor-postgres etutor-redis`.
+# If you must apply this file, name the services (`docker compose up -d
+# postgres redis minio`): it recreates any whose config changed, a short outage
+# for every tenant. Never a bare `up -d`: it would start the legacy app.
 # Cap each container's json-file log at 3 x 50 MB. Uncapped logs filled the
 # shared staging disk in Oct 2026 and took every container down (#2667).
 x-logging: &logging
@@ -10,6 +21,7 @@ services:
   postgres:
     image: pgvector/pgvector:pg16
     container_name: etutor-postgres
+    restart: unless-stopped
     logging: *logging
     environment:
       POSTGRES_DB: santepublique_aof
@@ -28,6 +40,7 @@ services:
   redis:
     image: redis:7-alpine
     container_name: etutor-redis
+    restart: unless-stopped
     logging: *logging
     volumes:
       - redisdata:/data

@@ -62,9 +62,12 @@ test: backend-test frontend-test
 PROD_HOST=deploy@94.250.201.110
 PROD_DIR=/home/deploy/etutor
 
+# Retired (#2811): there is no CI job that deploys production any more.
 prod-deploy:
-	gh workflow run deploy.yml -f environment=production
-	@echo "Dispatched. Watch with: gh run watch  (or check the Actions tab)"
+	@echo "Production is the set of tenants, updated from the reseller console"
+	@echo "(Tenants -> Update / Update all tenants), not from this repo."
+	@echo "See DEPLOY.md, section 'Production (tenants, from the console)'."
+	@exit 1
 
 prod-status:
 	ssh $(PROD_HOST) 'cd $(PROD_DIR) && docker compose ps && echo "---" && docker compose logs --tail=20'
