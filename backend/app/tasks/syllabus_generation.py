@@ -22,6 +22,27 @@ _EXTRACTION_POLL_SECONDS = 5
 _SUMMARY_CONCURRENCY = 3
 
 
+def _sources_kept_raw(sizes: list[int], budget: int) -> set[int]:
+    """Indexes of the sources whose raw text fits their fair share of ``budget``.
+
+    Smallest first, a source keeps its raw text while it fits the remaining
+    budget divided by the sources still to place; the first one that doesn't,
+    and every larger one, gets summarized. Summarizing a source that already
+    fits only replaced its own words with a paraphrase — on staging a 46k-char
+    source came back as a 60k-char "summary" (#2792).
+    """
+    kept: set[int] = set()
+    remaining_budget = budget
+    order = sorted(range(len(sizes)), key=lambda i: sizes[i])
+    for position, idx in enumerate(order):
+        share = remaining_budget / (len(order) - position)
+        if sizes[idx] > share:
+            break
+        kept.add(idx)
+        remaining_budget -= sizes[idx]
+    return kept
+
+
 def _pending_extraction(resources: list) -> list:
     """Resources whose text extraction has not finished yet."""
     from app.domain.models.course_resource import (
@@ -408,6 +429,20 @@ def generate_course_syllabus(
                 _cached_summaries: dict[int, str] = {}
                 _partial_threshold_chars = summary_max_tokens * 2
 
+                # Sources that fit their share of the budget go in as they are;
+                # only the larger ones are summarized (#2792).
+                _raw_kept = _sources_kept_raw(
+                    [len(txt) for _name, txt, _toc in pdf_full_texts], context_budget
+                )
+                for idx in _raw_kept:
+                    _cached_summaries[idx] = pdf_full_texts[idx][1]
+                if _raw_kept:
+                    logger.info(
+                        "Keeping small sources as raw text",
+                        course_id=course_id,
+                        raw=[pdf_full_texts[i][0] for i in sorted(_raw_kept)],
+                    )
+
                 _lookup_engine = create_engine(
                     _settings.database_url_sync,
                     pool_pre_ping=True,
@@ -419,6 +454,8 @@ def generate_course_syllabus(
                         for idx, (resource, pdf_entry) in enumerate(
                             zip(_resources_for_summarization, pdf_full_texts, strict=True)
                         ):
+                            if idx in _raw_kept:
+                                continue
                             if resource.summary_text:
                                 if (
                                     getattr(resource, "summary_status", None) == "partial"
@@ -533,6 +570,9 @@ def generate_course_syllabus(
                 pdf_summaries = []
                 for i, (name, txt, _toc) in enumerate(pdf_full_texts):
                     summary = _cached_summaries.get(i)
+                    if summary and len(summary) >= len(txt):
+                        # Never trade a source for a paraphrase longer than itself.
+                        summary = txt
                     if not summary:
                         logger.warning(
                             "No summary for resource — using the start of its text",
