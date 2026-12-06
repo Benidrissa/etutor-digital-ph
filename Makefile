@@ -62,9 +62,12 @@ test: backend-test frontend-test
 PROD_HOST=deploy@94.250.201.110
 PROD_DIR=/home/deploy/etutor
 
+# Retired (#2811): there is no CI job that deploys production any more.
 prod-deploy:
-	gh workflow run deploy.yml -f environment=production
-	@echo "Dispatched. Watch with: gh run watch  (or check the Actions tab)"
+	@echo "Production is the set of tenants, updated from the reseller console"
+	@echo "(Tenants -> Update / Update all tenants), not from this repo."
+	@echo "See DEPLOY.md, section 'Production (tenants, from the console)'."
+	@exit 1
 
 prod-status:
 	ssh $(PROD_HOST) 'cd $(PROD_DIR) && docker compose ps && echo "---" && docker compose logs --tail=20'
@@ -80,14 +83,7 @@ prod-rollback:
 	@false
 
 prod-backup:
-	@echo "TODO(#2119): automated pgdump + scp off-host. For now do it manually:"
-	@echo "  ssh $(PROD_HOST)"
-	@echo "  cd $(PROD_DIR)"
-	@echo "  docker compose exec -T postgres pg_dump -U postgres santepublique_aof | gzip > backups/manual-\$$(date +%Y%m%d-%H%M).sql.gz"
-	@echo "  scp deploy@host:.../*.sql.gz off-host-storage/"
-	@false
+	ssh $(PROD_HOST) '/home/deploy/sira-backup/pg-backup.sh'
 
 prod-restore-drill:
-	@echo "TODO(#2119): restore the latest backup into a side schema and validate."
-	@echo "  See DEPLOY.md > Backup + restore."
-	@false
+	ssh $(PROD_HOST) '/home/deploy/sira-backup/pg-restore-drill.sh'

@@ -10,6 +10,7 @@ services:
   postgres:
     image: pgvector/pgvector:pg16
     container_name: etutor-postgres
+    restart: unless-stopped
     logging: *logging
     environment:
       POSTGRES_DB: santepublique_aof
@@ -28,6 +29,7 @@ services:
   redis:
     image: redis:7-alpine
     container_name: etutor-redis
+    restart: unless-stopped
     logging: *logging
     volumes:
       - redisdata:/data
@@ -87,6 +89,7 @@ services:
   backend:
     image: ghcr.io/benidrissa/etutor-digital-ph/backend:latest
     container_name: etutor-backend
+    restart: unless-stopped
     logging: *logging
     environment:
       DATABASE_URL: postgresql+asyncpg://postgres:${POSTGRES_PASSWORD}@postgres:5432/santepublique_aof
@@ -163,6 +166,7 @@ services:
   frontend:
     image: ghcr.io/benidrissa/etutor-digital-ph/frontend:latest
     container_name: etutor-frontend
+    restart: unless-stopped
     logging: *logging
     environment:
       BACKEND_URL: http://etutor-backend:8000

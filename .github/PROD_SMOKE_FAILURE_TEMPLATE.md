@@ -1,5 +1,5 @@
 ---
-title: "[prod-smoke] Hourly smoke is RED on app.sira-donnia.org"
+title: "[prod-smoke] Production tenant smoke is RED"
 labels: ["bug", "priority:high", "observability", "automated"]
 assignees: []
 ---
@@ -8,20 +8,19 @@ The hourly production read-only smoke ([`./.github/workflows/prod-smoke.yml`](..
 
 **Latest failing run**: {{ env.RUN_URL }}
 
-**What the smoke checks**: see [`frontend/e2e/smoke/critical-paths.spec.ts`](../../frontend/e2e/smoke/critical-paths.spec.ts) — anonymous-only, read-only assertions on `app.sira-donnia.org`:
-- backend `/health`
-- public settings endpoint
-- PWA service worker `/sw.js` (currently `.fixme` until #2113 deploys)
-- anonymous course catalog / curricula index / about / login form
-- English locale parity
-- protected admin/user endpoints reject anonymous (auth-bypass sentinels)
+**What the smoke checks**: see [`frontend/e2e/smoke/critical-paths.spec.ts`](../../frontend/e2e/smoke/critical-paths.spec.ts). For each production tenant (list kept in the `PROD_SMOKE_TENANTS` secret), anonymous and read-only:
+- `/api/v1/courses` returns 200 and a JSON array (needs the database)
+- public settings endpoint returns `settings` and `branding`
+- `/api/v1/health/ready` reports `ready` (database and Redis; skipped while a tenant does not have it yet)
+- protected user/admin endpoints reject anonymous with 401 (auth-bypass sentinels)
+- the `/fr/login` form renders
 
 **What to do**:
 
-1. Open the workflow run linked above.
-2. Download the `prod-smoke-{run_id}` artifact (Playwright HTML report + traces).
-3. The report identifies which assertion failed. Trace files (under `test-results/`) replay the full browser session.
-4. Triage:
-   - If a real prod regression: file a fix issue, link it here, and **leave this open** until the smoke goes green again.
-   - If a transient (network, GH Actions infra): close this with a `transient` label.
-5. When the next green run occurs, the smoke job does **not** auto-close this issue (intentional — keeps a paper trail). Close manually after triage.
+1. Open the workflow run linked above. Tenant URLs are masked on purpose (public repo): the log names the tenant **label** and the failing check.
+2. Match the label to the `PROD_SMOKE_TENANTS` secret entry to find the tenant.
+3. Triage: if every tenant fails on the DB-backed check, suspect the shared Postgres/Redis first. If an empty tenant list is reported, the secret is missing.
+4. Real regression: file a fix issue, link it here, and **leave this open** until the smoke is green again. Transient (network, runner flake): close with a `transient` label.
+5. The smoke does not auto-close this issue (intentional paper trail). Close manually after triage.
+
+Full runbook: [DEPLOY.md > Monitoring](../../DEPLOY.md#monitoring) and [DEPLOY.md > Smoke is RED](../../DEPLOY.md#smoke-is-red-what-now).
