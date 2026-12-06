@@ -8,6 +8,7 @@ import { FlashcardDeck } from '@/components/learning/flashcard-deck';
 import { FlashcardSessionSummary } from '@/components/learning/flashcard-session-summary';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { SubscriptionRequired } from '@/components/shared/subscription-required';
 import { authClient, AuthError } from '@/lib/auth';
 import { ApiError, generateModuleFlashcards, getAllModuleProgress } from '@/lib/api';
 
@@ -79,6 +80,10 @@ export function FlashcardsContainer() {
     staleTime: 5 * 60 * 1000, // 5 minutes
     gcTime: 10 * 60 * 1000, // 10 minutes
     enabled: isAuthenticated, // Only fetch if authenticated
+    // A 4xx (e.g. 403 subscription_required) won't change on retry.
+    retry: (failureCount, err) =>
+      !(err instanceof AuthError && err.status !== undefined && err.status < 500) &&
+      failureCount < 1,
   });
 
   // Submit flashcard review
@@ -241,6 +246,13 @@ export function FlashcardsContainer() {
         </div>
       </div>
     );
+  }
+
+  if (
+    error instanceof AuthError &&
+    (error.code === 'subscription_required' || error.status === 403)
+  ) {
+    return <SubscriptionRequired />;
   }
 
   if (error) {
