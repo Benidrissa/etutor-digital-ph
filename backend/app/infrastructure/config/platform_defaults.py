@@ -486,6 +486,29 @@ SETTING_DEFINITIONS: list[SettingDef] = [
         {"min": 3, "max": 30},
     ),
     SettingDef(
+        "ai-rag-min-chunks-per-source",
+        "ai",
+        2,
+        "integer",
+        "RAG: chunks kept per document",
+        "In a course built from several documents, each document that matches a unit "
+        "well enough keeps up to this many of the retrieved chunks, so one document "
+        "cannot take every slot (#2819). 0 turns this off: the best chunks win, "
+        "whatever their document.",
+        {"min": 0, "max": 10},
+    ),
+    SettingDef(
+        "ai-rag-source-min-similarity",
+        "ai",
+        0.45,
+        "float",
+        "RAG: similarity a document needs to keep chunks",
+        "A document keeps its share of the retrieved chunks only for chunks at least "
+        "this similar to the unit (0 to 1). Lower it to mix documents more often, "
+        "raise it to mix them only when the second one is clearly relevant (#2819).",
+        {"min": 0.0, "max": 1.0},
+    ),
+    SettingDef(
         "rag-image-concurrency",
         "ai",
         4,
