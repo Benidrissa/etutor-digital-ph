@@ -83,14 +83,7 @@ prod-rollback:
 	@false
 
 prod-backup:
-	@echo "TODO(#2119): automated pgdump + scp off-host. For now do it manually:"
-	@echo "  ssh $(PROD_HOST)"
-	@echo "  cd $(PROD_DIR)"
-	@echo "  docker compose exec -T postgres pg_dump -U postgres santepublique_aof | gzip > backups/manual-\$$(date +%Y%m%d-%H%M).sql.gz"
-	@echo "  scp deploy@host:.../*.sql.gz off-host-storage/"
-	@false
+	ssh $(PROD_HOST) '/home/deploy/sira-backup/pg-backup.sh'
 
 prod-restore-drill:
-	@echo "TODO(#2119): restore the latest backup into a side schema and validate."
-	@echo "  See DEPLOY.md > Backup + restore."
-	@false
+	ssh $(PROD_HOST) '/home/deploy/sira-backup/pg-restore-drill.sh'
