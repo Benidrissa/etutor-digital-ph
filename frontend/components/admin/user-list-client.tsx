@@ -24,6 +24,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { apiFetch, API_BASE } from "@/lib/api";
 import { authClient } from "@/lib/auth";
+import { errorDetailMessage } from "@/lib/error-detail";
 
 interface AdminUser {
   id: string;
@@ -255,7 +256,7 @@ export function UserListClient() {
       });
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
-        throw new Error(body.detail || `Import failed: ${res.status}`);
+        throw new Error(errorDetailMessage(body?.detail, `Import failed: ${res.status}`));
       }
       const result = await res.json();
       setImportResult(result);

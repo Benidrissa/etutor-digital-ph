@@ -2,6 +2,7 @@
 
 import { authClient } from '@/lib/auth';
 import { API_BASE, type SourceImageMeta } from '@/lib/api';
+import { errorDetailMessage } from '@/lib/error-detail';
 
 export interface UploadedFile {
   file_id: string;
@@ -38,7 +39,7 @@ export async function transcribeAudio(
     if (response.status === 503) throw new Error('TRANSCRIBE_UNAVAILABLE');
     try {
       const err = await response.json();
-      throw new Error(err.detail || 'Transcription failed');
+      throw new Error(errorDetailMessage(err?.detail, 'Transcription failed'));
     } catch {
       throw new Error(`Transcription failed: ${response.status}`);
     }
@@ -79,7 +80,7 @@ export async function uploadTutorFile(
       } else {
         try {
           const err = JSON.parse(xhr.responseText);
-          reject(new Error(err.detail || 'Upload failed'));
+          reject(new Error(errorDetailMessage(err?.detail, 'Upload failed')));
         } catch {
           reject(new Error(`Upload failed: ${xhr.status}`));
         }

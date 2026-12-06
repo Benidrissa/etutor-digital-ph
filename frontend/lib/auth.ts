@@ -4,6 +4,7 @@
  */
 
 import { API_BASE } from "./api";
+import { errorDetailCode, errorDetailMessage } from "./error-detail";
 
 export interface User {
   id: string;
@@ -92,10 +93,29 @@ export interface SendLoginOTPResponse {
 }
 
 export class AuthError extends Error {
-  constructor(message: string, public status?: number) {
+  constructor(
+    message: string,
+    public status?: number,
+    // Machine-readable code from a structured `detail` (e.g. 'subscription_required').
+    public code?: string,
+    // The raw `detail` body, when the backend sent one.
+    public detail?: unknown,
+  ) {
     super(message);
     this.name = 'AuthError';
   }
+}
+
+/** Build an AuthError from a non-OK response, unwrapping structured `detail` (#2807). */
+async function authErrorFromResponse(response: Response): Promise<AuthError> {
+  const errorData = await response.json().catch(() => ({}));
+  const detail = errorData?.detail;
+  return new AuthError(
+    errorDetailMessage(detail, `Request failed with status ${response.status}`),
+    response.status,
+    errorDetailCode(detail),
+    detail,
+  );
 }
 
 class AuthClient {
@@ -125,11 +145,7 @@ class AuthClient {
     });
 
     if (!response.ok) {
-      const errorData = await response.json().catch(() => ({}));
-      throw new AuthError(
-        errorData.detail || `Request failed with status ${response.status}`,
-        response.status
-      );
+      throw await authErrorFromResponse(response);
     }
 
     return response.json();
@@ -416,11 +432,7 @@ class AuthClient {
           try {
             await this.refreshAccessToken();
           } catch {
-            const errorData = await response.json().catch(() => ({}));
-            throw new AuthError(
-              errorData.detail || `Request failed with status ${response.status}`,
-              response.status
-            );
+            throw await authErrorFromResponse(response);
           }
           headers['Authorization'] = `Bearer ${this.accessToken}`;
 
@@ -430,21 +442,13 @@ class AuthClient {
           });
 
           if (!retryResponse.ok) {
-            const errorData = await retryResponse.json().catch(() => ({}));
-            throw new AuthError(
-              errorData.detail || `Request failed with status ${retryResponse.status}`,
-              retryResponse.status
-            );
+            throw await authErrorFromResponse(retryResponse);
           }
 
           if (retryResponse.status === 204) return undefined as T;
           return retryResponse.json();
         } else {
-          const errorData = await response.json().catch(() => ({}));
-          throw new AuthError(
-            errorData.detail || `Request failed with status ${response.status}`,
-            response.status
-          );
+          throw await authErrorFromResponse(response);
         }
       }
 

@@ -143,7 +143,11 @@ async def require_active_subscription(
 ) -> AuthenticatedUser:
     """Require an active subscription to access content.
 
-    Admin users bypass this check (they have auto-provisioned subscriptions).
+    Staff (``admin`` and ``sub_admin``) bypass this check, like every other
+    content gate (``require_subscription_or_first_unit``, the quiz unit gate,
+    ``module_story_access``). The console provisions each tenant's admin as
+    ``sub_admin``, which has no auto-provisioned subscription, so without the
+    bypass a tenant's own admin was locked out of flashcards (#2807).
     First unit of each module is free — caller must check separately if needed.
 
     Raises:
@@ -151,6 +155,9 @@ async def require_active_subscription(
     """
     from ..domain.services.subscription_service import SubscriptionService
     from ..infrastructure.persistence.database import get_db_session
+
+    if user.role in _STAFF_ROLES:
+        return user
 
     async for session in get_db_session():
         sub = await SubscriptionService().get_active_subscription(uuid.UUID(user.id), session)

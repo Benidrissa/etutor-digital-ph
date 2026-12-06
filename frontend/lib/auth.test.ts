@@ -62,3 +62,55 @@ describe("authClient.getValidToken", () => {
     expect(AuthError).toBeDefined();
   });
 });
+
+describe("authClient.authenticatedFetch error detail", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    localStorage.setItem("access_token", makeToken(900));
+    vi.resetModules();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("unwraps a structured 403 detail instead of '[object Object]' (regression #2807)", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 403,
+      json: async () => ({
+        detail: {
+          code: "subscription_required",
+          message: "An active subscription is required to access this content.",
+        },
+      }),
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const { authClient } = await import("./auth");
+
+    await expect(authClient.authenticatedFetch("/api/v1/flashcards/due")).rejects.toMatchObject({
+      name: "AuthError",
+      status: 403,
+      code: "subscription_required",
+      message: "An active subscription is required to access this content.",
+    });
+  });
+
+  it("keeps a plain string detail as the message", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 404,
+      json: async () => ({ detail: "Not found" }),
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const { authClient } = await import("./auth");
+
+    await expect(authClient.authenticatedFetch("/api/v1/x")).rejects.toMatchObject({
+      status: 404,
+      message: "Not found",
+      code: undefined,
+    });
+  });
+});
