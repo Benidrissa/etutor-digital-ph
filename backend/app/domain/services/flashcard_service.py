@@ -15,7 +15,7 @@ from app.api.v1.schemas.content import FlashcardContent, FlashcardSetResponse
 from app.domain.models.content import GeneratedContent
 from app.domain.models.course import Course
 from app.domain.models.module import Module
-from app.domain.services.lesson_service import retrieve_with_fallback
+from app.domain.services.lesson_service import other_language, retrieve_with_fallback
 from app.domain.services.platform_settings_service import SettingsCache
 
 logger = structlog.get_logger()
@@ -193,12 +193,14 @@ class FlashcardGenerationService:
 
         module_title = module.title_fr if language == "fr" else module.title_en
 
-        if language == "fr":
-            query = f"concepts clés vocabulaire définitions {module_title} santé publique niveau {level}"
-        else:
-            query = (
-                f"key concepts vocabulary definitions {module_title} public health level {level}"
-            )
+        # Search in both languages so sources are picked for their content, not
+        # their language (#2796). No domain words: courses aren't all public
+        # health, and "level N" only added noise to the embedding.
+        queries = {
+            "fr": f"concepts clés vocabulaire définitions {module.title_fr}",
+            "en": f"key concepts vocabulary definitions {module.title_en}",
+        }
+        query = queries.get(language, queries["en"])
 
         logger.info("Retrieving relevant content chunks", query=query)
 
@@ -211,7 +213,7 @@ class FlashcardGenerationService:
             self.semantic_retriever,
             module,
             self._resolve_books_sources(module),
-            query,
+            [query, queries[other_language(language)]],
             "flashcards",
             level,
             language,
