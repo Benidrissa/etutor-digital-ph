@@ -4,6 +4,7 @@
  */
 import { apiFetch, ApiError, API_BASE } from "@/lib/api";
 import { authClient } from "@/lib/auth";
+import { errorDetailMessage } from "@/lib/error-detail";
 
 // ── Shared types ──────────────────────────────────────────────────────
 
@@ -176,7 +177,7 @@ export async function uploadCourseResource(
 
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
-    return { ok: false, error: body?.detail || "Upload failed" };
+    return { ok: false, error: errorDetailMessage(body?.detail, "Upload failed") };
   }
   const body = await res.json().catch(() => ({}));
   return {
