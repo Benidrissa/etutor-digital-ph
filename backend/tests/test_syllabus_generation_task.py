@@ -720,3 +720,61 @@ class TestSyllabusSourceInput:
         assert "### book a\nTABLE OF CONTENTS A " + "a" * 30 in context
         assert "### book b\nSUMMARY FROM book b" in context
         assert book_a.summary_text is None  # a fallback excerpt is not saved as a summary
+
+
+class TestSmallSourcesKeptRaw:
+    """#2792 — sources that fit their share of the budget aren't summarized."""
+
+    def test_fair_share_allocation(self):
+        from app.tasks.syllabus_generation import _sources_kept_raw
+
+        # Staging test course: RDQA, M&E guide, WHO guideline vs a 400k budget.
+        assert _sources_kept_raw([46_444, 101_401, 425_907], 400_000) == {0, 1}
+        assert _sources_kept_raw([500, 500], 900) == set()
+        assert _sources_kept_raw([1_000, 10], 500) == {1}
+        assert _sources_kept_raw([], 500) == set()
+
+    def test_small_source_goes_in_raw_and_only_the_large_one_is_summarized(
+        self, sample_module_dicts
+    ):
+        small = _resource("handout", "SMALL SOURCE TEXT " * 2)  # 36 chars
+        large = _resource("textbook", "L" * 300, content_hash="hl")
+        session = TestSyllabusSourceInput._session([[small, large]])
+        summarized = []
+
+        def fake_summarize(entries, **kwargs):
+            summarized.append(entries[0][0])
+            return [f"SUMMARY FROM {entries[0][0]}"]
+
+        result, _ = TestSyllabusSourceInput()._run(
+            session,
+            sample_module_dicts,
+            lambda key, default=None: 200 if key == "syllabus-context-budget-chars" else default,
+            extra_patches=(
+                patch("app.ai.pdf_summarizer.summarize_pdfs_sync", side_effect=fake_summarize),
+            ),
+        )
+
+        assert result["status"] == "complete"
+        assert summarized == ["textbook"]
+        context = _syllabus_context(session)
+        assert "### handout\nSMALL SOURCE TEXT SMALL SOURCE TEXT" in context
+        assert "### textbook\nSUMMARY FROM textbook" in context
+        assert small.summary_text is None  # raw text isn't stored as a summary
+
+    def test_a_summary_longer_than_its_source_is_replaced_by_the_source(self, sample_module_dicts):
+        a = _resource("a", "A" * 150, summary="LONG " * 80, content_hash="ha")  # 400 chars
+        b = _resource("b", "B" * 150, summary="short b", content_hash="hb")
+        session = TestSyllabusSourceInput._session([[a, b]])
+
+        result, _ = TestSyllabusSourceInput()._run(
+            session,
+            sample_module_dicts,
+            lambda key, default=None: 200 if key == "syllabus-context-budget-chars" else default,
+            extra_patches=(patch("app.ai.pdf_summarizer.summarize_pdfs_sync"),),
+        )
+
+        assert result["status"] == "complete"
+        context = _syllabus_context(session)
+        assert "### a\n" + "A" * 150 in context
+        assert "### b\nshort b" in context

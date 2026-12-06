@@ -1,6 +1,7 @@
 """Semantic retrieval service for the RAG pipeline."""
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
@@ -37,6 +38,12 @@ _EXCLUDED_KINDS = ("body_text",)
 _HIGH_PRECISION_REF_TYPES = ("explicit", "contextual")
 
 
+def _distinct_queries(query: str | Sequence[str]) -> list[str]:
+    """Non-empty query strings, stripped, duplicates removed, order kept."""
+    items = [query] if isinstance(query, str) else list(query)
+    return list(dict.fromkeys(q.strip() for q in items if q and q.strip()))
+
+
 @dataclass
 class SearchResult:
     """Result from semantic search."""
@@ -61,7 +68,7 @@ class SemanticRetriever:
 
     async def search(
         self,
-        query: str,
+        query: str | Sequence[str],
         top_k: int | None = None,
         min_similarity: float = 0.3,
         filters: dict[str, Any] | None = None,
@@ -71,7 +78,12 @@ class SemanticRetriever:
         Perform semantic search on document chunks.
 
         Args:
-            query: Search query text
+            query: Search query text, or several phrasings of the same query
+                (e.g. the unit title in French and in English). With several,
+                each is searched and every chunk keeps its best score, so a
+                chunk is judged against the phrasing in its own language:
+                a single-language query otherwise favours sources in that
+                language over the relevant ones (#2796).
             top_k: Number of top results to return
             min_similarity: Minimum similarity threshold (0.0-1.0)
             filters: Optional filters (source, level, language, chapter)
@@ -81,28 +93,41 @@ class SemanticRetriever:
             List of SearchResult objects ordered by similarity
         """
         top_k = top_k or SettingsCache.instance().get("ai-rag-default-top-k", 8)
-        if not query.strip():
+        queries = _distinct_queries(query)
+        if not queries:
             return []
 
         from app.ai.usage_context import ai_usage_context
 
-        # Generate embedding for query. Ledger fallback feature: callers that
-        # set a more specific feature (tutor_chat, lesson_generation, ...) win.
+        # Generate embeddings for the queries. Ledger fallback feature: callers
+        # that set a more specific feature (tutor_chat, lesson_generation, ...) win.
         with ai_usage_context("rag_query", only_if_unset=True):
-            query_embedding = await self.embedding_service.generate_embedding(query)
+            if len(queries) == 1:
+                embeddings = [await self.embedding_service.generate_embedding(queries[0])]
+            else:
+                embeddings = await self.embedding_service.generate_embeddings_batch(queries)
 
-        session_provided = session is not None
-        if not session_provided:
+        async def _search_all(session: AsyncSession) -> list[SearchResult]:
+            if len(embeddings) == 1:
+                return await self._perform_search(
+                    embeddings[0], top_k, min_similarity, filters, session
+                )
+            best: dict[Any, SearchResult] = {}
+            for embedding in embeddings:
+                for result in await self._perform_search(
+                    embedding, top_k, min_similarity, filters, session
+                ):
+                    key = result.chunk.id
+                    if key not in best or result.similarity_score > best[key].similarity_score:
+                        best[key] = result
+            return sorted(best.values(), key=lambda r: r.similarity_score, reverse=True)[:top_k]
+
+        if session is None:
             from app.infrastructure.persistence.database import async_session_factory
 
             async with async_session_factory() as session:
-                return await self._perform_search(
-                    query_embedding, top_k, min_similarity, filters, session
-                )
-        else:
-            return await self._perform_search(
-                query_embedding, top_k, min_similarity, filters, session
-            )
+                return await _search_all(session)
+        return await _search_all(session)
 
     async def _perform_search(
         self,
@@ -258,7 +283,7 @@ class SemanticRetriever:
 
     async def search_for_module(
         self,
-        query: str,
+        query: str | Sequence[str],
         user_level: int,
         user_language: str,
         books_sources: dict[str, list[str]] | None = None,
