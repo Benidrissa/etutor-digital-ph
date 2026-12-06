@@ -120,21 +120,17 @@ The lesson chapter rows stay. After the next forward deploy, module stories are 
 
 ## Backup + restore
 
-Today (pre-#2119): on the prod host, a manual pgdump:
+Implemented in [`infrastructure/backup/`](infrastructure/backup/README.md) (#2513). Full install, rclone and restore instructions are in its README.
 
-```bash
-ssh deploy@94.250.201.110
-cd /home/deploy/etutor
-docker compose exec -T postgres pg_dump -U postgres santepublique_aof | \
-  gzip > backups/pre-manual-$(date +%Y%m%d-%H%M).sql.gz
-```
+- **Schedule** (deploy user crontab on the production host): `pg-backup.sh` nightly at 01:30 UTC, `media-sync.sh` weekly, `pg-restore-drill.sh --from-remote` monthly.
+- **What**: every database on the shared `etutor-postgres` (tenant DBs, console DB), listed at run time, plus roles (`globals.sql`) and a `MANIFEST` (sizes, sha256, alembic revisions).
+- **Local**: `/home/deploy/backups/pg/<UTC stamp>/`, 7 days, always at least the newest 2 runs. Aborts before writing if less than 5 GB is free.
+- **Off-host**: gpg-AES256 encrypted archive uploaded with rclone to `BACKUP_REMOTE` (35 days). The destination is an owner decision and is **not configured yet**: until then backups are local-only. Keep the passphrase in the owner's password manager, without it the off-host copies are unreadable. MinIO buckets go to an rclone crypt remote.
+- **Drill**: `make prod-restore-drill` (newest local run) or `pg-restore-drill.sh --from-remote` on the host. It restores into a throwaway container with no network and prints PASS/FAIL.
+- **Ad hoc backup**: `make prod-backup`.
+- **Never** `pg_restore` over a live database: restore to a new name, verify, swap during a maintenance window with that tenant's backend and celery stopped.
 
-After #2119 lands:
-- Pre-deploy snapshot is automatic (workflow step).
-- Daily cron snapshot to off-host storage.
-- `make prod-backup` for ad-hoc; `make prod-restore-drill` for verification.
-
-Until then, **before any DB-mutating PR ships to prod**, run the manual pgdump above and copy it off-host (e.g. `scp deploy@94.250.201.110:.../*.sql.gz ./local/`).
+Note: the pre-deploy dump of the old `deploy-production` workflow job (retired in #2811) only ever covered the legacy `santepublique_aof` database, never the tenant databases.
 
 ---
 
@@ -176,12 +172,12 @@ Thin wrappers around `gh workflow run` + SSH. Run from the repo root.
 make prod-deploy           # gh workflow run deploy.yml -f environment=production
 make prod-status           # SSH to prod, docker compose ps + recent logs
 make prod-rollback         # (pending #2119) — restore previous-pinned image digest
-make prod-backup           # (pending #2119) — manual pgdump + scp off-host
-make prod-restore-drill    # (pending #2119) — restore latest backup into a side schema
+make prod-backup           # run the installed pg-backup.sh on prod (see Backup + restore)
+make prod-restore-drill    # run the installed pg-restore-drill.sh on prod
 make prod-smoke            # gh workflow run prod-smoke.yml --ref main (manual smoke)
 ```
 
-`prod-rollback`, `prod-backup`, `prod-restore-drill` print a `# TODO(#2119)` notice today; #2119 fills them in.
+`prod-rollback` prints a `# TODO(#2119)` notice today; #2119 fills it in.
 
 ---
 
