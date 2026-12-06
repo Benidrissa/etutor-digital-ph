@@ -143,33 +143,74 @@ Until then, **before any DB-mutating PR ships to prod**, run the manual pgdump a
 
 ---
 
+## Monitoring
+
+Production is a set of per-tenant instances (one domain each) plus the shared postgres/redis/minio in the `~/etutor` compose project and the console. Three independent layers watch it.
+
+### 1. Hourly tenant smoke (GitHub Actions)
+
+`.github/workflows/prod-smoke.yml` runs `frontend/e2e/smoke/critical-paths.spec.ts` against every tenant listed in the `PROD_SMOKE_TENANTS` repository secret. The repo is public, so tenant domains live only in that secret; the workflow masks them and logs show tenant **labels**, never URLs.
+
+Format: one `label=https://base.url` entry per line (commas also work). Labels are short slugs (letters, digits, `-`, `_`); only `https://` URLs are accepted. Labels **are** printed in the public logs: use neutral ones (`t1`, `t2`, ...) if tenant names should not be public.
+
+```bash
+gh secret set PROD_SMOKE_TENANTS --repo Benidrissa/etutor-digital-ph <<'LIST'
+acme=https://learn.example.org
+school2=https://elearning.example.com
+LIST
+```
+
+An ad-hoc run (`workflow_dispatch`) can override the list with its `tenants` input, same format. Workflow inputs are not secret and are visible in this public repo, so use that input only for fake or test hosts (for example a deliberately broken entry to check the smoke goes red); use the secret for real runs. An empty or missing secret makes the job fail loudly.
+
+### 2. External uptime monitor (OWNER ACTION)
+
+The Actions smoke depends on GitHub (Actions can be blocked, for example by a billing lock). Set up an HTTP-check service that is independent of GitHub and of both hosts, and that alerts by **email and SMS**:
+
+- one monitor per tenant on `https://<tenant-domain>/api/v1/health/ready` (expect HTTP 200). Until a tenant runs an image containing this endpoint, use `https://<tenant-domain>/api/v1/courses` instead;
+- one monitor on the console: `https://console.sira-donnia.org`;
+- interval 5 minutes.
+
+`/api/v1/health/ready` checks Postgres and Redis (3 s bound each) and answers 503 if either fails. `/health` stays dependency-free on purpose (Traefik and deploy healthchecks use it), so never monitor on it alone.
+
+### 3. GitHub failure emails
+
+Enable Settings -> Notifications -> Actions (failed workflows) so failed runs also reach your inbox. The scheduled smoke also opens or updates a `[prod-smoke]` tracking issue.
+
+---
+
 ## Smoke is RED, what now?
 
-The hourly cron (`.github/workflows/prod-smoke.yml`) will have already opened or commented on a tracking issue titled `[prod-smoke] Hourly smoke is RED on app.sira-donnia.org`. Each red run downloads the Playwright HTML report + traces as a workflow artifact (30-day retention).
+The hourly cron (`.github/workflows/prod-smoke.yml`) opens or comments on a tracking issue titled `[prod-smoke] Production tenant smoke is RED`. There is no report artifact (public repo, it would expose tenant URLs): triage from the **job log**, which names the tenant label and the failing check. Map a label to a tenant through the `PROD_SMOKE_TENANTS` secret (see Monitoring).
+
+**Reading the failure**:
+
+| Failing check | Likely cause |
+|---|---|
+| `PROD_SMOKE_TENANTS is empty` | secret missing or blank; set it (see Monitoring) |
+| every tenant: courses list or readiness | shared postgres/redis down (see below) |
+| one tenant: everything, DNS or connection error | that tenant's stack or Traefik route is down |
+| one tenant: courses 5xx, others fine | that tenant's backend or its schema |
+| users/me or admin not 401 | **auth-bypass regression: treat as a security incident** |
+| login page only | tenant frontend container down or broken build |
 
 **Triage order** (5-minute time budget; escalate if exceeded):
 
 1. **Open the workflow run** linked from the tracking issue.
-2. **Check Sentry** — `https://sentry.io/organizations/sira/projects/sira-prod/` (DSN in `.env.prod.example`). Spike in 5xx? Auth-bypass spike? That's the headline cause.
-3. **Check PostHog** — top-of-funnel events still firing? If `/dashboard` traffic dropped to zero, the FE is broken at routing level, not at the smoked endpoint.
-4. **Check Traefik logs**:
+2. **Shared services first** (without a restart policy they once stayed down for 6 weeks):
    ```bash
    ssh deploy@94.250.201.110
-   docker logs etutor-traefik --tail 200
+   docker ps -a --filter name=etutor-postgres --filter name=etutor-redis --filter name=etutor-minio
+   docker start etutor-postgres etutor-redis   # only if Exited; never stop or recreate them casually
    ```
-   404 storms = a service container down. Connection refused = a backend container down.
-5. **Check service container status**:
-   ```bash
-   docker compose ps
-   docker logs etutor-backend --tail 200
-   docker logs etutor-frontend --tail 200
-   ```
-6. **If a recent deploy is the suspect**: rollback (see above). Don't waste time forensics on a known-failing release; restore service first, dig later.
+3. **Check Traefik logs**: `docker logs etutor-traefik --tail 200`. 404 storms = a service container down; connection refused = a backend container down.
+4. **Check the tenant's containers** (`docker ps` filtered by the tenant name) and their logs.
+5. **Check Sentry** (`https://sentry.io/organizations/sira/projects/sira-prod/`) for a 5xx spike.
+6. **If a recent deploy is the suspect**: rollback (see above). Restore service first, dig later.
 
 Categories:
-- **Real prod regression** → file a fix issue, link to the tracking issue, **leave the tracking issue open** until the smoke is green for 24h.
-- **Transient (network blip, GH Actions runner flake)** → close with a `transient` label.
-- **Known fixme** (currently `/sw.js` 404 pending #2113 deploy) — mentioned in the smoke spec; don't open a new tracking issue for these.
+- **Real prod regression**: file a fix issue, link it to the tracking issue, **leave the tracking issue open** until the smoke is green for 24h.
+- **Transient (network blip, runner flake)**: close with a `transient` label.
+- **Readiness skipped (404)**: the tenant does not run an image with `/api/v1/health/ready` yet; not a failure.
 
 ---
 
