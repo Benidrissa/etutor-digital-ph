@@ -37,11 +37,29 @@ _EXCLUDED_KINDS = ("body_text",)
 # (issue #2072).
 _HIGH_PRECISION_REF_TYPES = ("explicit", "contextual")
 
+# Share of a module-scoped search kept for each document of a course (#2819).
+# A plain top-k lets the best-matching document fill every slot, so a course
+# built from several documents never mixes them within one unit. Each
+# document whose best chunks reach the similarity floor keeps up to this many
+# slots; the rest still go by score.
+MIN_CHUNKS_PER_SOURCE_SETTING = "ai-rag-min-chunks-per-source"
+SOURCE_MIN_SIMILARITY_SETTING = "ai-rag-source-min-similarity"
+DEFAULT_MIN_CHUNKS_PER_SOURCE = 2
+DEFAULT_SOURCE_MIN_SIMILARITY = 0.45
+
 
 def _distinct_queries(query: str | Sequence[str]) -> list[str]:
     """Non-empty query strings, stripped, duplicates removed, order kept."""
     items = [query] if isinstance(query, str) else list(query)
     return list(dict.fromkeys(q.strip() for q in items if q and q.strip()))
+
+
+def _source_balance_settings() -> tuple[int, float]:
+    """(chunks kept per document, similarity a document's chunk needs to keep one)."""
+    cache = SettingsCache.instance()
+    per_source = int(cache.get(MIN_CHUNKS_PER_SOURCE_SETTING, DEFAULT_MIN_CHUNKS_PER_SOURCE) or 0)
+    min_similarity = float(cache.get(SOURCE_MIN_SIMILARITY_SETTING, DEFAULT_SOURCE_MIN_SIMILARITY))
+    return max(per_source, 0), min_similarity
 
 
 @dataclass
@@ -60,6 +78,59 @@ class SearchResult:
         return {"chunk": self.chunk.to_dict(), "similarity_score": self.similarity_score}
 
 
+def _document_key(result: SearchResult) -> tuple[Any, str] | None:
+    """The document a result comes from, or None when it is not tied to one."""
+    if not result.source_label:
+        return None
+    return (getattr(result.chunk, "source", None), result.source_label)
+
+
+def balance_by_source(
+    results: Sequence[SearchResult],
+    top_k: int,
+    per_source: int,
+    min_similarity: float,
+) -> list[SearchResult]:
+    """The best ``top_k`` results, keeping a share for every relevant document (#2819).
+
+    Each document keeps up to ``per_source`` of its best chunks scoring at
+    least ``min_similarity``: every document's best first, then every
+    document's second, and so on, so that as many documents as possible are
+    represented when slots run short. Remaining slots go by score. With fewer
+    than two such documents this is the plain top-k, so single-document
+    courses are unchanged.
+    """
+    ranked = sorted(results, key=lambda r: r.similarity_score, reverse=True)
+    if per_source <= 0 or top_k <= 0:
+        return ranked[:top_k]
+
+    kept_per_document: dict[tuple[Any, str], int] = {}
+    reserved: list[tuple[int, SearchResult]] = []
+    for result in ranked:
+        key = _document_key(result)
+        if key is None or result.similarity_score < min_similarity:
+            continue
+        rank = kept_per_document.get(key, 0)
+        if rank >= per_source:
+            continue
+        reserved.append((rank, result))
+        kept_per_document[key] = rank + 1
+    if len(kept_per_document) < 2:
+        return ranked[:top_k]
+
+    # Stable sort: by rank within its document, then by score.
+    reserved.sort(key=lambda item: item[0])
+    chosen = [result for _, result in reserved[:top_k]]
+    chosen_ids = {result.chunk.id for result in chosen}
+    for result in ranked:
+        if len(chosen) >= top_k:
+            break
+        if result.chunk.id not in chosen_ids:
+            chosen.append(result)
+            chosen_ids.add(result.chunk.id)
+    return sorted(chosen, key=lambda r: r.similarity_score, reverse=True)
+
+
 class SemanticRetriever:
     """Service for performing semantic search on document chunks."""
 
@@ -73,6 +144,7 @@ class SemanticRetriever:
         min_similarity: float = 0.3,
         filters: dict[str, Any] | None = None,
         session: AsyncSession | None = None,
+        balance_sources: bool = False,
     ) -> list[SearchResult]:
         """
         Perform semantic search on document chunks.
@@ -88,6 +160,9 @@ class SemanticRetriever:
             min_similarity: Minimum similarity threshold (0.0-1.0)
             filters: Optional filters (source, level, language, chapter)
             session: Database session
+            balance_sources: Keep a share of the results for every document
+                that matches well enough (see ``balance_by_source``) instead
+                of letting the best-matching one take every slot (#2819).
 
         Returns:
             List of SearchResult objects ordered by similarity
@@ -96,6 +171,16 @@ class SemanticRetriever:
         queries = _distinct_queries(query)
         if not queries:
             return []
+
+        per_source, source_min_similarity = (
+            _source_balance_settings() if balance_sources else (0, 0.0)
+        )
+        # Only passed when balancing, so the plain search keeps its signature.
+        balance_kwargs: dict[str, Any] = (
+            {"per_source": per_source, "source_min_similarity": source_min_similarity}
+            if per_source > 0
+            else {}
+        )
 
         from app.ai.usage_context import ai_usage_context
 
@@ -109,18 +194,24 @@ class SemanticRetriever:
 
         async def _search_all(session: AsyncSession) -> list[SearchResult]:
             if len(embeddings) == 1:
-                return await self._perform_search(
-                    embeddings[0], top_k, min_similarity, filters, session
+                results = await self._perform_search(
+                    embeddings[0], top_k, min_similarity, filters, session, **balance_kwargs
                 )
-            best: dict[Any, SearchResult] = {}
-            for embedding in embeddings:
-                for result in await self._perform_search(
-                    embedding, top_k, min_similarity, filters, session
-                ):
-                    key = result.chunk.id
-                    if key not in best or result.similarity_score > best[key].similarity_score:
-                        best[key] = result
-            return sorted(best.values(), key=lambda r: r.similarity_score, reverse=True)[:top_k]
+                if not balance_kwargs:
+                    return results
+            else:
+                best: dict[Any, SearchResult] = {}
+                for embedding in embeddings:
+                    for result in await self._perform_search(
+                        embedding, top_k, min_similarity, filters, session, **balance_kwargs
+                    ):
+                        key = result.chunk.id
+                        if key not in best or result.similarity_score > best[key].similarity_score:
+                            best[key] = result
+                results = list(best.values())
+            if balance_kwargs:
+                return balance_by_source(results, top_k, per_source, source_min_similarity)
+            return sorted(results, key=lambda r: r.similarity_score, reverse=True)[:top_k]
 
         if session is None:
             from app.infrastructure.persistence.database import async_session_factory
@@ -136,8 +227,16 @@ class SemanticRetriever:
         min_similarity: float,
         filters: dict[str, Any] | None,
         session: AsyncSession,
+        per_source: int = 0,
+        source_min_similarity: float = 0.0,
     ) -> list[SearchResult]:
-        """Perform the actual search using pgvector."""
+        """Perform the actual search using pgvector.
+
+        With ``per_source`` > 0 the result is the top ``top_k`` plus, for each
+        document, its best ``per_source`` chunks scoring at least
+        ``source_min_similarity`` — the candidates ``balance_by_source`` picks
+        from (#2819). Similarity is computed once, in the same scan.
+        """
         # Build the base query with cosine similarity
         # Convert embedding to PostgreSQL vector literal to avoid asyncpg binding issues
         embedding_literal = "[" + ",".join(str(x) for x in query_embedding) + "]"
@@ -185,8 +284,7 @@ class SemanticRetriever:
 
         where_sql = " AND ".join(where_clauses)
 
-        query_str = f"""
-        SELECT * FROM (
+        scored_sql = f"""
             SELECT
                 id, content, source, chapter, page, level, language,
                 token_count, chunk_index, created_at,
@@ -198,11 +296,37 @@ class SemanticRetriever:
                 1 - ({vec_expr}) as similarity
             FROM document_chunks
             WHERE {where_sql}
-        ) sub
-        WHERE similarity >= :min_similarity
-        ORDER BY similarity DESC
-        LIMIT :limit
         """
+
+        if per_source > 0:
+            query_str = f"""
+            SELECT * FROM (
+                SELECT
+                    scored.*,
+                    row_number() OVER (ORDER BY similarity DESC) AS overall_rank,
+                    row_number() OVER (
+                        PARTITION BY source, document_name ORDER BY similarity DESC
+                    ) AS source_rank
+                FROM ({scored_sql}) scored
+                WHERE similarity >= :min_similarity
+            ) ranked
+            WHERE overall_rank <= :limit
+               OR (
+                   document_name IS NOT NULL
+                   AND source_rank <= :per_source
+                   AND similarity >= :source_min_similarity
+               )
+            ORDER BY similarity DESC
+            """
+            params["per_source"] = per_source
+            params["source_min_similarity"] = source_min_similarity
+        else:
+            query_str = f"""
+            SELECT * FROM ({scored_sql}) sub
+            WHERE similarity >= :min_similarity
+            ORDER BY similarity DESC
+            LIMIT :limit
+            """
 
         params["min_similarity"] = min_similarity
         params["limit"] = top_k
@@ -302,11 +426,15 @@ class SemanticRetriever:
             session: Database session
 
         Returns:
-            List of SearchResult objects filtered by user context
+            List of SearchResult objects filtered by user context. Every
+            document of the course that matches well enough keeps a share
+            of them (#2819).
         """
         top_k = top_k or SettingsCache.instance().get("ai-rag-default-top-k", 8)
         filters = self._build_module_filters(user_level, books_sources)
-        return await self.search(query=query, top_k=top_k, filters=filters, session=session)
+        return await self.search(
+            query=query, top_k=top_k, filters=filters, session=session, balance_sources=True
+        )
 
     @staticmethod
     def _build_module_filters(
