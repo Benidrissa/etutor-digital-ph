@@ -419,7 +419,11 @@ class TestFlashcardGenerationService:
         )
 
         call_args = mock_semantic_retriever.search_for_module.call_args
-        assert "Fondements de la Santé Publique" in call_args[1]["query"]
+        queries = call_args[1]["query"]
+        # Lesson language first, then the other language (#2796); no domain words.
+        assert "Fondements de la Santé Publique" in queries[0]
+        assert "Foundations of Public Health" in queries[1]
+        assert all("niveau" not in q and "level" not in q for q in queries)
 
     def test_extract_sources_from_flashcards(
         self,
