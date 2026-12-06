@@ -1,0 +1,50 @@
+# Static landing page for the apex domain (#2812). Standalone compose project,
+# deployed by hand (see README.md): it is not part of docker-compose.prod.*.yml
+# and does not touch the shared postgres/redis/minio.
+
+# Same log cap as docker-compose.prod.sira-donnia.yml (3 x 50 MB per container).
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "50m"
+    max-file: "3"
+
+services:
+  landing:
+    image: nginx:1.27-alpine
+    container_name: sira-landing
+    restart: unless-stopped
+    logging: *logging
+    volumes:
+      - ./site:/usr/share/nginx/html:ro
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    networks:
+      - proxy
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: proxy
+
+      # Apex + www -> landing page. Same entrypoint and cert resolver as the
+      # other production routers (docker-compose.prod.sira-donnia.yml).
+      traefik.http.routers.sira-landing.rule: Host(`sira-donnia.org`) || Host(`www.sira-donnia.org`)
+      traefik.http.routers.sira-landing.entrypoints: websecure
+      traefik.http.routers.sira-landing.tls.certresolver: letsencrypt
+      traefik.http.services.sira-landing.loadbalancer.server.port: "80"
+
+      # app.sira-donnia.org (legacy app host, now stopped) -> apex, temporary
+      # redirect (302) so it can be repointed later.
+      traefik.http.routers.sira-landing-app.rule: Host(`app.sira-donnia.org`)
+      traefik.http.routers.sira-landing-app.entrypoints: websecure
+      traefik.http.routers.sira-landing-app.tls.certresolver: letsencrypt
+      traefik.http.routers.sira-landing-app.middlewares: sira-landing-app-redirect
+      traefik.http.routers.sira-landing-app.service: sira-landing
+      # Explicit priority so the redirect wins if the stopped legacy router for
+      # the same host is ever started again.
+      traefik.http.routers.sira-landing-app.priority: "100"
+      traefik.http.middlewares.sira-landing-app-redirect.redirectregex.regex: ^https://app\.sira-donnia\.org/.*
+      traefik.http.middlewares.sira-landing-app-redirect.redirectregex.replacement: https://sira-donnia.org/
+      traefik.http.middlewares.sira-landing-app-redirect.redirectregex.permanent: "false"
+
+networks:
+  proxy:
+    external: true

@@ -1,0 +1,73 @@
+/* Sira landing page. No JS, no external fonts: system font stack only.
+   Brand green #22c55e is the product theme colour (backend settings.py
+   app_theme_color). White text on it fails WCAG AA, so it is used only for
+   decoration; text and buttons use the darker --brand-dark. */
+:root {
+  --brand: #22c55e;
+  --brand-dark: #166534;   /* white on it: 7.1:1 */
+  --ink: #14231a;          /* on white: 16.3:1 */
+  --muted: #3f4f45;        /* on white: 8.6:1 */
+  --bg: #ffffff;
+  --bg-soft: #f0fdf4;
+  --line: #bbd9c5;
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  font: 1rem/1.6 system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  color: var(--ink);
+  background: var(--bg);
+  overflow-wrap: break-word;
+}
+a { color: var(--brand-dark); }
+a:focus-visible, .btn:focus-visible {
+  outline: 3px solid var(--ink);
+  outline-offset: 2px;
+}
+.wrap { max-width: 64rem; margin: 0 auto; padding: 0 1rem; }
+header.top { border-bottom: 1px solid var(--line); }
+header.top .wrap {
+  display: flex; align-items: center; justify-content: space-between; gap: .5rem;
+  min-height: 3.5rem;
+}
+.logo { display: flex; align-items: center; gap: .5rem; font-weight: 700; font-size: 1.25rem; color: var(--ink); text-decoration: none; min-height: 44px; }
+.logo img { width: 32px; height: 32px; border-radius: 6px; }
+.lang a {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: 44px; min-height: 44px; padding: 0 .5rem;
+  font-weight: 600; text-decoration: none;
+}
+.lang a[aria-current="true"] { text-decoration: underline; color: var(--ink); }
+.hero { background: var(--bg-soft); border-bottom: 4px solid var(--brand); padding: 2.5rem 0 3rem; }
+h1 { font-size: 2.5rem; line-height: 1.1; margin: 0 0 .25rem; }
+.tagline { font-size: 1.125rem; font-weight: 600; color: var(--brand-dark); margin: 0 0 1rem; }
+.lead { font-size: 1.125rem; color: var(--muted); max-width: 40rem; margin: 0 0 1.5rem; }
+.btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-height: 48px; min-width: 44px; padding: .5rem 1.5rem;
+  background: var(--brand-dark); color: #fff; font-weight: 700;
+  border-radius: 8px; text-decoration: none; text-align: center;
+}
+.btn:hover { background: #14532d; }
+section { padding: 2.5rem 0; }
+h2 { font-size: 1.5rem; line-height: 1.25; margin: 0 0 1.25rem; }
+h3 { font-size: 1.125rem; margin: 0 0 .25rem; }
+p { margin: 0 0 .75rem; }
+ol.steps, ul.grid { list-style: none; margin: 0; padding: 0; display: grid; gap: 1rem; }
+.steps li, .grid li { border: 1px solid var(--line); border-radius: 8px; padding: 1rem; background: var(--bg); }
+.steps li { border-left: 4px solid var(--brand); }
+.steps .n { font-weight: 700; color: var(--brand-dark); }
+.soft { background: var(--bg-soft); }
+footer { border-top: 1px solid var(--line); padding: 1.5rem 0; color: var(--muted); font-size: .9375rem; }
+footer a { display: inline-block; min-height: 44px; line-height: 44px; }
+@media (min-width: 40rem) {
+  h1 { font-size: 3.5rem; }
+  .hero { padding: 4rem 0 4.5rem; }
+  .steps { grid-template-columns: repeat(3, 1fr); }
+  .grid { grid-template-columns: repeat(2, 1fr); }
+}
+@media (min-width: 60rem) {
+  .grid { grid-template-columns: repeat(3, 1fr); }
+}
+@media (prefers-reduced-motion: no-preference) { .btn { transition: background .15s; } }
