@@ -1,6 +1,6 @@
 """Local authentication service with TOTP MFA."""
 
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -20,6 +20,24 @@ from app.domain.services.totp_service import TOTPService
 from app.infrastructure.config.settings import settings
 
 logger = get_logger(__name__)
+
+
+def _lock_remaining_minutes(locked_until: datetime | None) -> int | None:
+    """Minutes left on a brute-force lock, or None when it isn't active.
+
+    The lock columns are ``timestamp with time zone``, so the database returns
+    aware datetimes; comparing them with naive ``datetime.utcnow()`` raised a
+    TypeError on every attempt once a lock was set, which made the lock
+    permanent (#2804). A naive value is read as UTC.
+    """
+    if locked_until is None:
+        return None
+    if locked_until.tzinfo is None:
+        locked_until = locked_until.replace(tzinfo=UTC)
+    remaining = (locked_until - datetime.now(UTC)).total_seconds()
+    if remaining <= 0:
+        return None
+    return max(1, int(remaining // 60))
 
 
 class AuthenticationError(Exception):
@@ -279,11 +297,8 @@ class LocalAuthService:
             _LOCKOUT_MINUTES = _cache.get("auth-totp-lockout-minutes", 15)
 
             # Check account lockout
-            if (
-                totp_record.locked_until is not None
-                and totp_record.locked_until > datetime.utcnow()
-            ):
-                remaining = int((totp_record.locked_until - datetime.utcnow()).total_seconds() / 60)
+            remaining = _lock_remaining_minutes(totp_record.locked_until)
+            if remaining is not None:
                 raise AuthenticationError(
                     f"Account temporarily locked due to too many failed attempts. "
                     f"Try again in {remaining} minute(s)."
@@ -303,7 +318,7 @@ class LocalAuthService:
             if not is_valid:
                 totp_record.failed_attempts = (totp_record.failed_attempts or 0) + 1
                 if totp_record.failed_attempts >= _MAX_FAILED:
-                    totp_record.locked_until = datetime.utcnow() + timedelta(
+                    totp_record.locked_until = datetime.now(UTC) + timedelta(
                         minutes=_LOCKOUT_MINUTES
                     )
                     totp_record.failed_attempts = 0
@@ -1006,13 +1021,8 @@ class LocalAuthService:
             _MAX_FAILED = _cache.get("auth-max-failed-password-attempts", 10)
             _LOCKOUT_MINUTES = _cache.get("auth-password-lockout-minutes", 15)
 
-            if (
-                user.password_locked_until is not None
-                and user.password_locked_until > datetime.utcnow()
-            ):
-                remaining = int(
-                    (user.password_locked_until - datetime.utcnow()).total_seconds() / 60
-                )
+            remaining = _lock_remaining_minutes(user.password_locked_until)
+            if remaining is not None:
                 raise AuthenticationError(
                     f"Account temporarily locked due to too many failed attempts. "
                     f"Try again in {remaining} minute(s)."
@@ -1023,7 +1033,7 @@ class LocalAuthService:
             if not is_valid:
                 user.failed_password_attempts = (user.failed_password_attempts or 0) + 1
                 if user.failed_password_attempts >= _MAX_FAILED:
-                    user.password_locked_until = datetime.utcnow() + timedelta(
+                    user.password_locked_until = datetime.now(UTC) + timedelta(
                         minutes=_LOCKOUT_MINUTES
                     )
                     user.failed_password_attempts = 0
