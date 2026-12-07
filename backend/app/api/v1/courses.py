@@ -23,6 +23,7 @@ from app.domain.models.module_unit import ModuleUnit
 from app.domain.models.progress import UserModuleProgress
 from app.domain.models.quiz import PlacementTestAttempt, QuizAttempt, SummativeAssessmentAttempt
 from app.domain.models.taxonomy import CourseTaxonomy, TaxonomyCategory
+from app.domain.services.course_slug_service import find_course_by_slug
 from app.domain.services.enrollment_helper import enroll_user_in_course
 
 logger = get_logger(__name__)
@@ -371,8 +372,9 @@ async def get_course_detail(
         pass
 
     if not course:
-        result = await db.execute(select(Course).where(Course.slug == course_id_or_slug))
-        course = result.scalar_one_or_none()
+        # Also finds a course by a slug it had before a rename (#2817); the response
+        # carries the current slug and the page redirects to it.
+        course = await find_course_by_slug(db, course_id_or_slug)
 
     if not course:
         raise HTTPException(status_code=404, detail="Course not found")

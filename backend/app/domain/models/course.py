@@ -80,6 +80,18 @@ class Course(Base):
     )
 
 
+class CourseSlugAlias(Base):
+    """A slug a course had before it was renamed, kept so old links still work (#2817)."""
+
+    __tablename__ = "course_slug_aliases"
+
+    slug: Mapped[str] = mapped_column(String, primary_key=True)
+    course_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("courses.id", ondelete="CASCADE"), index=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
 class UserCourseEnrollment(Base):
     __tablename__ = "user_course_enrollment"
 

@@ -15,8 +15,8 @@ from structlog import get_logger
 
 from app.api.deps import get_db as get_db_session
 from app.api.deps_local_auth import get_current_user
-from app.domain.models.course import Course
 from app.domain.models.preassessment import CoursePreAssessment
+from app.domain.services.course_slug_service import find_course_by_slug
 from app.domain.services.platform_settings_service import SettingsCache
 
 from ...domain.models.quiz import PlacementTestAttempt
@@ -41,8 +41,7 @@ async def _load_default_course_preassessment(
 ) -> CoursePreAssessment | None:
     """Load preassessment for the default course from the database."""
     default_slug = SettingsCache.instance().get("default-course-slug", "sante-publique-aof")
-    course_result = await db.execute(select(Course).where(Course.slug == default_slug))
-    default_course = course_result.scalar_one_or_none()
+    default_course = await find_course_by_slug(db, default_slug)
     if default_course is None:
         return None
     result = await db.execute(
