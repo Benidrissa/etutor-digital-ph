@@ -6,7 +6,7 @@ from app.domain.models.base import Base
 from app.domain.models.certificate import Certificate, CertificateTemplate
 from app.domain.models.content import GeneratedContent
 from app.domain.models.conversation import TutorConversation, TutorMessage
-from app.domain.models.course import Course, UserCourseEnrollment
+from app.domain.models.course import Course, CourseSlugAlias, UserCourseEnrollment
 from app.domain.models.course_bundle import CourseBundle
 from app.domain.models.course_quality import (
     CourseGlossaryTerm,
@@ -86,6 +86,7 @@ __all__ = [
     "CoursePreAssessment",
     "CourseQualityRun",
     "CourseResource",
+    "CourseSlugAlias",
     "Curriculum",
     "CurriculumCourse",
     "CreditAccount",

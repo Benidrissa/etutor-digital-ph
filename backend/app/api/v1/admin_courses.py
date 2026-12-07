@@ -32,6 +32,11 @@ from app.domain.models.quiz import PlacementTestAttempt
 from app.domain.models.source_image import SourceImage, SourceImageChunk
 from app.domain.models.taxonomy import TaxonomyCategory
 from app.domain.models.user import UserRole
+from app.domain.services.course_slug_service import (
+    course_slug_base,
+    refresh_draft_slug,
+    unique_course_slug,
+)
 from app.domain.services.lesson_service import LessonGenerationService
 from app.tasks.content_generation import generate_lesson_task, pregenerate_on_publish_task
 from app.tasks.image_indexation import reindex_course_images
@@ -494,14 +499,6 @@ async def _unindexed_source_names(course: Course, db) -> list[str]:
     return names
 
 
-def _slugify(text: str) -> str:
-    slug = text.lower().strip()
-    slug = re.sub(r"[^\w\s-]", "", slug)
-    slug = re.sub(r"[\s_-]+", "-", slug)
-    slug = re.sub(r"^-+|-+$", "", slug)
-    return slug
-
-
 @router.get("", response_model=list[CourseResponse])
 async def list_courses_admin(
     current_user: AuthenticatedUser = Depends(require_role(UserRole.admin, UserRole.sub_admin)),
@@ -536,15 +533,7 @@ async def create_course(
     db=Depends(get_db_session),
 ) -> CourseResponse:
     """Create a new course (draft). Admin only."""
-    base_slug = _slugify(request.title_en or request.title_fr)
-    slug = base_slug
-    suffix = 1
-    while True:
-        existing = await db.execute(select(Course).where(Course.slug == slug))
-        if existing.scalar_one_or_none() is None:
-            break
-        slug = f"{base_slug}-{suffix}"
-        suffix += 1
+    slug = await unique_course_slug(db, course_slug_base(request))
 
     # Look up taxonomy categories by slug
     all_slugs = (
@@ -621,12 +610,17 @@ async def update_course(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Course not found")
 
     taxonomy_fields = {"course_domain", "course_level", "audience_type"}
-    for field, value in request.model_dump(exclude_unset=True).items():
+    data = request.model_dump(exclude_unset=True)
+    for field, value in data.items():
         if field not in taxonomy_fields:
             setattr(course, field, value)
 
+    # Until the course is first published its URL follows its title, so the
+    # AI wizard's placeholder title does not stay in the URL (#2817).
+    if {"title_fr", "title_en", "languages"} & data.keys():
+        await refresh_draft_slug(db, course)
+
     # Update taxonomy if any taxonomy fields were provided
-    data = request.model_dump(exclude_unset=True)
     if taxonomy_fields & data.keys():
         all_slugs = (
             [(s, "domain") for s in data.get("course_domain", [])]
