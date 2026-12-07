@@ -150,8 +150,10 @@ async def refresh_draft_slug(db: AsyncSession, course: Course) -> None:
     """Rebuild the slug of a never-published course from its current title.
 
     A course that was published once keeps its slug: learners may have its link.
+    A course that is not a draft counts as published even without
+    ``published_at`` (``seed_e2e_users.py`` creates such courses).
     """
-    if course.published_at is not None:
+    if course.published_at is not None or course.status != "draft":
         return
     slug = await unique_course_slug(db, course_slug_base(course), course.id)
     await change_course_slug(db, course, slug, keep_old=False)

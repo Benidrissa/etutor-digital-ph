@@ -14,6 +14,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from app.api.v1 import admin_courses
+from app.api.v1.admin_courses import UpdateCourseRequest, update_course
 from app.domain.models.course import Course, CourseSlugAlias
 from app.domain.services.course_slug_service import (
     FALLBACK_SLUG,
@@ -54,6 +56,7 @@ def _course(slug: str, title_fr: str, title_en: str, *, published: bool = False)
         title_fr=title_fr,
         title_en=title_en,
         languages="fr,en",
+        status="published" if published else "draft",
         published_at=datetime.now(UTC) if published else None,
     )
 
@@ -196,6 +199,57 @@ async def test_published_slug_does_not_follow_the_title() -> None:
     await refresh_draft_slug(db, course)
     assert course.slug == "ethique-des-affaires"
     db.execute.assert_not_awaited()
+
+
+async def test_published_course_without_published_at_keeps_its_slug() -> None:
+    # seed_e2e_users.py creates published courses without published_at.
+    course = _course("e2e-published-course", "E2E", "E2E")
+    course.status = "published"
+    db = _db()
+    await refresh_draft_slug(db, course)
+    assert course.slug == "e2e-published-course"
+    db.execute.assert_not_awaited()
+
+
+# ── PATCH /admin/courses/{id} ────────────────────────────────────────
+
+
+@pytest.fixture
+def stub_response(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make update_course return the course's slug instead of a full response."""
+    monkeypatch.setattr(admin_courses, "_fetch_image_count", AsyncMock(return_value=0))
+    monkeypatch.setattr(admin_courses, "_course_to_response", lambda course, **_: course.slug)
+
+
+async def _patch(course: Course, db: AsyncMock, **fields) -> str:
+    db.commit = AsyncMock()
+    db.refresh = AsyncMock()
+    return await update_course(course.id, UpdateCourseRequest(**fields), MagicMock(), db)
+
+
+async def test_patching_a_draft_title_renames_its_slug(stub_response: None) -> None:
+    course = _course("nouveau-cours-ai-3", "Nouveau cours (AI)", "New course (AI)")
+    db = _db(_result(one=course), _result(scalars=[]), _result())
+    slug = await _patch(course, db, title_fr="Éthique des affaires", title_en="Business Ethics")
+    assert slug == course.slug == "ethique-des-affaires"
+
+
+async def test_patching_a_published_title_keeps_its_slug(stub_response: None) -> None:
+    course = _course(
+        "ethique-des-affaires", "Éthique des affaires", "Business Ethics", published=True
+    )
+    db = _db(_result(one=course))
+    slug = await _patch(course, db, title_fr="Éthique et RSE")
+    assert slug == "ethique-des-affaires"
+    assert db.execute.await_count == 1
+
+
+async def test_patching_other_fields_keeps_the_draft_slug(stub_response: None) -> None:
+    course = _course("nouveau-cours-ai-3", "Nouveau cours (AI)", "New course (AI)")
+    db = _db(_result(one=course))
+    slug = await _patch(course, db, estimated_hours=12)
+    assert slug == "nouveau-cours-ai-3"
+    assert db.execute.await_count == 1
 
 
 # ── find_course_by_slug ──────────────────────────────────────────────
